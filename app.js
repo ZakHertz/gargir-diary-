@@ -81,6 +81,14 @@ class DemoStore {
   async init() { seedDemoIfNeeded(); }
   async loadIndex() { return LS.get('demo:index', null); }
   async saveIndex(index) { LS.set('demo:index', index); }
+  async loadSearchIndex() { return LS.get('demo:search-index', null); }
+  async saveSearchIndex(index) { LS.set('demo:search-index', index); }
+  async searchIndexRevision() {
+    return revisionHash(LS.get('demo:search-index', null));
+  }
+  cachedSearchIndexRevision() {
+    return revisionHash(LS.get('demo:search-index', null));
+  }
   async loadEntry(date) { return LS.get('demo:entry:' + date, null); }
   async saveEntry(entry) { LS.set('demo:entry:' + entry.date, stripTransient(entry)); }
   async entryRevision(date) { return revisionHash(LS.get('demo:entry:' + date, null)); }
@@ -198,6 +206,7 @@ class DriveStore {
     // spend round-trips rediscovering files we already know.
     this.entryFiles = LS.get('drive:entryFiles', {}); // date -> {id, revision}
     this.indexFile = LS.get('drive:indexFile', null); // {id, revision}
+    this.searchIndexFile = LS.get('drive:searchIndexFile', null);
     this.signalFiles = LS.get('drive:signalFiles', {});
     this.onAuthExpired = null; // set by auth code; returns Promise<token>
   }
@@ -242,6 +251,9 @@ class DriveStore {
     LS.set('drive:entryFiles', this.entryFiles);
   }
   rememberIndexFile() { LS.set('drive:indexFile', this.indexFile); }
+  rememberSearchIndexFile() {
+    LS.set('drive:searchIndexFile', this.searchIndexFile);
+  }
 
   revisionOf(meta) {
     if (!meta) return null;
@@ -402,6 +414,45 @@ class DriveStore {
       CONFIG.JOURNAL_FOLDER_ID, 'index.json', index, this.indexFile);
     this.rememberIndexFile();
   }
+  async locateSearchIndexFile() {
+    if (this.searchIndexFile && this.searchIndexFile.id) {
+      const meta = await this.fileMeta(this.searchIndexFile.id);
+      if (meta) {
+        this.searchIndexFile = { id: meta.id, revision: this.revisionOf(meta) };
+        this.rememberSearchIndexFile();
+        return this.searchIndexFile;
+      }
+      this.searchIndexFile = null;
+    }
+    const f = await this.findChild(
+      CONFIG.JOURNAL_FOLDER_ID, 'search-index.json');
+    if (!f) return null;
+    this.searchIndexFile = { id: f.id, revision: this.revisionOf(f) };
+    this.rememberSearchIndexFile();
+    return this.searchIndexFile;
+  }
+  async searchIndexRevision() {
+    const f = await this.locateSearchIndexFile();
+    return f ? f.revision : null;
+  }
+  cachedSearchIndexRevision() {
+    return this.searchIndexFile ? this.searchIndexFile.revision : null;
+  }
+  async loadSearchIndex(knownRevision) {
+    if (knownRevision && this.searchIndexFile && this.searchIndexFile.id) {
+      const data = await this.downloadJson(this.searchIndexFile.id);
+      this.searchIndexFile.revision = knownRevision;
+      return data;
+    }
+    const f = await this.locateSearchIndexFile();
+    return f ? this.downloadJson(f.id) : null;
+  }
+  async saveSearchIndex(index) {
+    this.searchIndexFile = await this.uploadJson(
+      CONFIG.JOURNAL_FOLDER_ID, 'search-index.json', index,
+      this.searchIndexFile);
+    this.rememberSearchIndexFile();
+  }
   async loadEntry(date, knownRevision) {
     const cached = this.entryFiles[date];
     if (knownRevision && cached && cached.id) {
@@ -561,6 +612,13 @@ const state = {
   showColors: LS.get('showColors', true),
   feedShown: 30,
   feedQuery: '',
+  searchIndex: L.sanitizeSearchIndex(LS.get('searchIndex', null)),
+  searchIndexDirty: false,
+  searchIndexRevision: null,
+  remoteSearchIndexCache: null,
+  searchIndexSyncTimer: null,
+  searchSort: LS.get('searchSort', 'relevance'),
+  searchBackfill: { running: false, done: 0, total: 0 }, 
   calMonth: L.todayISO().slice(0, 7), // YYYY-MM
   started: false,
   // Co-editing: last revision seen per day + index, polling state.
@@ -702,7 +760,7 @@ async function syncDay(date) {
       remote = await state.store.loadEntry(date, rev);
       state.entryRevisions[date] = state.store.cachedEntryRevision(date);
     }
-    const activity = isOpen ? L.remoteActivity(base, remote, state.author) : null;
+    const activity = isOpen ? L.remoteActivity(base, remote, state.author, true) : null;
     const merged = L.mergeEntries(local, remote, base);
     const changedByMerge = !L.entriesEqual(merged, local);
     const needsUpload = !L.entriesEqual(merged, remote);
@@ -750,6 +808,7 @@ async function syncDay(date) {
     state.indexDirty = true;
     LS.set('index', state.index);
     scheduleIndexSync(5000);
+    noteEntryForSearch(merged);
     return { changed: stillOpen && changedByMerge, prevEntry };
   } finally {
     syncingDays.delete(date);
@@ -794,6 +853,169 @@ async function syncIndex() {
     scheduleIndexSync(15000); // entry lane unaffected; retry later
   } finally {
     indexSyncing = false;
+  }
+}
+
+/* ---- smart search index: local copy + search-index.json in Drive ----
+ * Full-text docs live in search-index.json inside the private journal
+ * folder (same trust boundary as entry.json files) and in a local
+ * copy, so search is instant and works offline. No backend, no API
+ * key, no cloud AI: ranking runs on this device (logic.js). Updates
+ * are debounced behind entry sync and never block writing. */
+
+function noteEntryForSearch(entry) {
+  if (!entry || !entry.date) return;
+  const before = JSON.stringify(state.searchIndex.entries[entry.date] || null);
+  state.searchIndex = L.applyEntryToSearchIndex(state.searchIndex, entry, now());
+  const after = JSON.stringify(state.searchIndex.entries[entry.date] || null);
+  if (before === after) return;
+  LS.set('searchIndex', state.searchIndex);
+  state.searchIndexDirty = true;
+  scheduleSearchIndexSync(5000);
+  renderSearchStatus();
+}
+
+function scheduleSearchIndexSync(delay) {
+  clearTimeout(state.searchIndexSyncTimer);
+  state.searchIndexSyncTimer = setTimeout(() => {
+    syncSearchIndex().catch((e) =>
+      console.warn('search index sync failed', e));
+  }, delay === undefined ? 5000 : delay);
+}
+
+let searchIndexSyncing = false;
+async function syncSearchIndex() {
+  if (searchIndexSyncing || !state.searchIndexDirty) return;
+  if (!navigator.onLine && !DEMO_MODE) {
+    scheduleSearchIndexSync(20000);
+    return;
+  }
+  searchIndexSyncing = true;
+  try {
+    const rev = await state.store.searchIndexRevision();
+    let remote;
+    if (rev && rev === state.searchIndexRevision &&
+        state.remoteSearchIndexCache) {
+      remote = state.remoteSearchIndexCache;
+    } else {
+      remote = await state.store.loadSearchIndex(rev);
+      state.remoteSearchIndexCache = remote;
+    }
+    state.searchIndexRevision = state.store.cachedSearchIndexRevision();
+    const merged = L.mergeSearchIndex(state.searchIndex, remote);
+    state.searchIndex = merged;
+    LS.set('searchIndex', merged);
+    if (JSON.stringify(merged) !==
+        JSON.stringify(L.sanitizeSearchIndex(remote))) {
+      await state.store.saveSearchIndex(merged);
+      state.searchIndexRevision = state.store.cachedSearchIndexRevision();
+      state.remoteSearchIndexCache = merged;
+    }
+    state.searchIndexDirty = false;
+  } catch (err) {
+    notePossibleQuotaError(err);
+    scheduleSearchIndexSync(20000); // search stays local meanwhile
+  } finally {
+    searchIndexSyncing = false;
+  }
+}
+
+/** Pull the shared search index once at boot (background, best-effort). */
+async function loadRemoteSearchIndex() {
+  try {
+    const remote = await state.store.loadSearchIndex();
+    state.searchIndexRevision = state.store.cachedSearchIndexRevision();
+    state.remoteSearchIndexCache = remote;
+    if (remote) {
+      state.searchIndex = L.mergeSearchIndex(state.searchIndex, remote);
+      LS.set('searchIndex', state.searchIndex);
+    }
+    // Anything already on this device joins the index for free.
+    LS.keys('entry:').forEach((k) => {
+      const e = LS.get(k, null);
+      if (e && e.date) {
+        state.searchIndex =
+          L.applyEntryToSearchIndex(state.searchIndex, e, now());
+      }
+    });
+    LS.set('searchIndex', state.searchIndex);
+    renderSearchStatus();
+    if (!$('#view-feed').hidden && state.feedQuery) renderFeed();
+  } catch (err) {
+    console.warn('search index load failed (local copy still works)', err);
+  }
+}
+
+/**
+ * Progressive backfill: fetch entry.json files for days not yet in the
+ * search index, newest first, a few at a time with pauses — quota
+ * friendly, invisible, and it stops when the tab is hidden/offline or
+ * Drive pushes back. Feed hydration also feeds the index lazily.
+ */
+async function backfillSearchIndex() {
+  if (state.searchBackfill.running) return;
+  if (!navigator.onLine && !DEMO_MODE) return;
+  const summaries = effectiveIndex().entries;
+  const missing = L.planSearchBackfill(summaries, state.searchIndex, 100000);
+  if (!missing.length) { renderSearchStatus(); return; }
+  state.searchBackfill = { running: true, done: 0, total: missing.length };
+  renderSearchStatus();
+  try {
+    for (const date of missing) {
+      if (document.hidden || (!navigator.onLine && !DEMO_MODE)) break;
+      if (now() < state.quotaBackoffUntil) break;
+      try {
+        const entry = await state.store.loadEntry(date);
+        if (entry) {
+          feedEntryCache.set(date, entry);
+          noteEntryForSearch(entry);
+        } else {
+          // Summary without a file (deleted elsewhere): tombstone it so
+          // backfill does not retry forever.
+          state.searchIndex.entries[date] = {
+            date, deleted: true, updatedAt: summaries[date].updatedAt || 0,
+            indexedAt: now(),
+          };
+          LS.set('searchIndex', state.searchIndex);
+          state.searchIndexDirty = true;
+          scheduleSearchIndexSync(5000);
+        }
+      } catch (err) {
+        notePossibleQuotaError(err);
+        break; // try again on a later visit to the feed
+      }
+      state.searchBackfill.done++;
+      renderSearchStatus();
+      // Gentle pace: ~4 entries/sec max, well under Drive quotas.
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  } finally {
+    state.searchBackfill.running = false;
+    renderSearchStatus();
+    if (!$('#view-feed').hidden && state.feedQuery) renderFeed();
+  }
+}
+
+function renderSearchStatus() {
+  const el = document.getElementById('search-status');
+  if (!el) return;
+  const summaries = effectiveIndex().entries;
+  const total = Object.keys(summaries).length;
+  const docs = state.searchIndex.entries;
+  const indexed = Object.keys(summaries).filter(
+    (d) => docs[d] && !docs[d].deleted).length;
+  const bf = state.searchBackfill;
+  if (bf.running) {
+    el.textContent = 'בונה אינדקס חיפוש… ' + indexed + '/' + total +
+      ' רשומות (ברקע, בלי להפריע)';
+  } else if (total && indexed < total) {
+    el.textContent = 'אינדקס חיפוש: ' + indexed + '/' + total +
+      ' רשומות · השאר יתווספו ברקע';
+  } else if (total) {
+    el.textContent = 'חיפוש חכם במכשיר · ' + total +
+      ' רשומות באינדקס · בלי שרת ובלי ענן AI';
+  } else {
+    el.textContent = 'חיפוש חכם במכשיר · מילים, נושאים ותאריכים';
   }
 }
 
@@ -855,7 +1077,7 @@ function applyRemoteEntry(remote, revision) {
     return false;
   }
   const prevEntry = JSON.parse(JSON.stringify(stripTransient(state.entry)));
-  const activity = L.remoteActivity(state.base, remote, state.author);
+  const activity = L.remoteActivity(state.base, remote, state.author, true);
   const merged = L.mergeEntries(state.entry, remote, state.base);
   const changed = !L.entriesEqual(merged, state.entry);
   const needsUpload = !L.entriesEqual(merged, remote);
@@ -908,8 +1130,9 @@ function renderPresencePill() {
   let authorId = null, text = null, live = false;
   if (state.typingAuthor && now() < state.typingUntil) {
     authorId = state.typingAuthor;
-    text = CONFIG.AUTHORS[authorId].name + ' ' +
-      (AUTHOR_TYPING[authorId] || 'מקליד/ה') + '…';
+    const names = {};
+    Object.entries(CONFIG.AUTHORS).forEach(([id, a]) => { names[id] = a.name; });
+    text = L.typingLabel(authorId, state.author, names);
   } else if (state.connState === 'p2p') {
     authorId = state.p2pPeerAuthor; text = 'מחובר ישירות ⚡'; live = true;
   } else if (state.connState === 'connecting') {
@@ -923,9 +1146,11 @@ function renderPresencePill() {
     authorId = a.author;
     const ageMs = now() - (a.updatedAt || 0);
     text = ageMs < 120000
-      ? 'נערך לפני רגע על ידי ' + CONFIG.AUTHORS[a.author].name
+      ? 'נערך לפני רגע על ידי ' + L.caretFlagLabel(a.author, state.author,
+          { zak: CONFIG.AUTHORS.zak.name, yifat: CONFIG.AUTHORS.yifat.name })
       : 'נערך לפני ' + Math.round(ageMs / 60000) + ' דקות על ידי ' +
-        CONFIG.AUTHORS[a.author].name;
+        L.caretFlagLabel(a.author, state.author,
+          { zak: CONFIG.AUTHORS.zak.name, yifat: CONFIG.AUTHORS.yifat.name });
   }
   if (!text) { el.hidden = true; return; }
   el.innerHTML = authorId ? authorAvatar(authorId, 'small') : '';
@@ -976,7 +1201,9 @@ function currentLocalCaret() {
   if (wrap && active.classList.contains('block-text')) {
     return { blockId: wrap.dataset.blockId, offset: caretOffset(active) };
   }
-  return state.localCaret;
+  // Focus left the writing area: no caret to show on the other side
+  // (a stale caret would hover as a ghost where I no longer am).
+  return null;
 }
 
 function localPresence() {
@@ -1019,6 +1246,16 @@ function applyRemotePresence(presence, author) {
       presence.ts < state.lastPresenceTs) return;
   if (presence.ts) state.lastPresenceTs = presence.ts;
   if (presence.typing && author) noteRemoteTyping(author);
+  else if (author && state.typingAuthor === author) {
+    state.typingAuthor = null; // stopped typing: pill clears at once
+    state.typingUntil = 0;
+    renderPresencePill();
+  }
+  if (!presence.caret && author && state.remoteCaret &&
+      state.remoteCaret.author === author) {
+    state.remoteCaret = null; // left the editor: caret clears at once
+    renderRemoteCaret();
+  }
   if (presence.caret && author) {
     state.remoteCaret = { author, caret: presence.caret, at: now() };
     renderRemoteCaret();
@@ -1059,7 +1296,8 @@ function renderRemoteCaret() {
   }
   if (el.parentElement !== host) host.appendChild(el);
   const flag = el.querySelector('.remote-caret-flag');
-  flag.textContent = CONFIG.AUTHORS[rc.author].name;
+  flag.textContent = L.caretFlagLabel(rc.author, state.author,
+    { zak: CONFIG.AUTHORS.zak.name, yifat: CONFIG.AUTHORS.yifat.name });
   el.className = 'remote-caret caret-' + rc.author;
 
   const hostRect = host.getBoundingClientRect();
@@ -1327,8 +1565,8 @@ function applyP2PEntry(remote, fromAuthor) {
     return;
   }
   const prevEntry = JSON.parse(JSON.stringify(stripTransient(state.entry)));
-  const activity = L.remoteActivity(state.base, remote, state.author) ||
-    (fromAuthor && fromAuthor !== state.author
+  const activity = L.remoteActivity(state.base, remote, state.author, true) ||
+    (fromAuthor
       ? { author: fromAuthor, updatedAt: remote.updatedAt || now() } : null);
   const merged = L.mergeEntries(state.entry, remote, state.base);
   const changed = !L.entriesEqual(merged, state.entry);
@@ -2929,7 +3167,26 @@ function renderFeed() {
   });
   const authorNames = {};
   Object.entries(CONFIG.AUTHORS).forEach(([id, a]) => { authorNames[id] = a.name; });
-  const dates = L.searchEntries(idx.entries, state.feedQuery, texts, authorNames);
+  // Smart local search: instant from the on-device index (offline too).
+  const searching = !!state.feedQuery.trim();
+  const results = searching
+    ? L.smartSearch(state.searchIndex, idx.entries, state.feedQuery, {
+        texts, authorNames, sort: state.searchSort, limit: 50 })
+    : null;
+  const dates = searching
+    ? results.map((r) => r.date)
+    : L.searchEntries(idx.entries, '', texts, authorNames);
+  const resultByDate = {};
+  if (results) results.forEach((r) => { resultByDate[r.date] = r; });
+  renderSearchStatus();
+  const sortEl = $('#search-sort');
+  if (sortEl) {
+    sortEl.hidden = !searching;
+    sortEl.querySelectorAll('.sort-btn').forEach((b) =>
+      b.classList.toggle('active', b.dataset.sort === state.searchSort));
+  }
+  const clearEl = $('#search-clear');
+  if (clearEl) clearEl.hidden = !searching;
   const list = $('#feed-list');
   list.textContent = '';
   $('#feed-empty').hidden = dates.length > 0;
@@ -2945,7 +3202,7 @@ function renderFeed() {
       }, { rootMargin: '400px' })
     : null;
 
-  const shownDates = state.feedQuery ? dates : dates.slice(0, state.feedShown);
+  const shownDates = searching ? dates : dates.slice(0, state.feedShown);
   shownDates.forEach((date) => {
     const s = idx.entries[date];
     const d = L.parseISODate(date);
@@ -2959,6 +3216,7 @@ function renderFeed() {
         `<span class="feed-sub"></span></span>` +
       `</div>` +
       `<div class="feed-photos"></div>` +
+      `<p class="feed-reason" hidden></p>` +
       `<p class="feed-excerpt" hidden></p>`;
     card.querySelector('.dow').textContent =
       new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(d).toUpperCase();
@@ -2978,15 +3236,41 @@ function renderFeed() {
         ? `<span class="feed-anniversary">❤️ ${L.anniversaryInfo(date).count} חודשים</span>` : '') +
       (L.kidsAgeLine(date)
         ? `<span class="feed-kids">${escHtml(L.kidsAgeLine(date))}</span>` : '');
+    const hit = resultByDate[date];
+    if (hit) {
+      if (hit.reason) {
+        const reasonEl = card.querySelector('.feed-reason');
+        reasonEl.textContent = '✨ ' + hit.reason;
+        reasonEl.hidden = false;
+      }
+      if (hit.snippet && hit.snippet.length) {
+        // Segments -> text nodes + <mark>; entry text never via innerHTML.
+        const ex = card.querySelector('.feed-excerpt');
+        ex.textContent = '';
+        hit.snippet.forEach((seg) => {
+          if (seg.mark) {
+            const mark = document.createElement('mark');
+            mark.textContent = seg.text;
+            ex.appendChild(mark);
+          } else {
+            ex.appendChild(document.createTextNode(seg.text));
+          }
+        });
+        ex.hidden = false;
+        card.dataset.snippet = '1';
+      }
+    }
     card.addEventListener('click', () => { openDay(date); showView('entry'); });
     list.appendChild(card);
     if (feedObserver) feedObserver.observe(card);
     else hydrateFeedItem(card);
   });
-  $('#feed-more').hidden = !!state.feedQuery || dates.length <= state.feedShown;
-  if (state.feedQuery && !dates.length) {
+  $('#feed-more').hidden = searching || dates.length <= state.feedShown;
+  if (searching && !dates.length) {
     $('#feed-empty').hidden = false;
-    $('#feed-empty').textContent = 'לא נמצאו רשומות שמתאימות לחיפוש.';
+    $('#feed-empty').textContent =
+      'לא נמצאו רשומות. נסו מילה אחרת, נושא (טיול, שבת, הילדים) ' +
+      'או תאריך (בפברואר 2024, לפני שנה, ט׳ בחודש).';
   } else if (dates.length) {
     $('#feed-empty').textContent = 'עוד אין רשומות. הרשומה הראשונה מחכה בלשונית ״היום״.';
   }
@@ -3003,6 +3287,7 @@ async function hydrateFeedItem(card) {
   }
   if (!entry || !card.isConnected) return;
   feedEntryCache.set(date, entry);
+  noteEntryForSearch(entry); // lazy backfill from feed loads
 
   const photos = (entry.blocks || []).filter((b) => b.type === 'photo' && b.fileId);
   if (photos.length) {
@@ -3022,7 +3307,7 @@ async function hydrateFeedItem(card) {
     });
     card.querySelector('.feed-photos').appendChild(grid);
   }
-  const firstText = (entry.blocks || []).find(
+  const firstText = card.dataset.snippet ? null : (entry.blocks || []).find(
     (b) => b.type === 'text' && L.runsToText(b.runs).trim());
   if (firstText) {
     const ex = card.querySelector('.feed-excerpt');
@@ -3572,7 +3857,11 @@ function wireJump() {
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
-      if ($('#jump-overlay').hidden) openJumpSheet();
+      // Feed on screen: Ctrl+K is content search. Elsewhere: date jump.
+      if (!$('#view-feed').hidden && $('#jump-overlay').hidden) {
+        $('#feed-search').focus();
+        $('#feed-search').select();
+      } else if ($('#jump-overlay').hidden) openJumpSheet();
       else closeJumpSheet();
     } else if (e.key === 'Escape' && !$('#jump-overlay').hidden) {
       closeJumpSheet();
@@ -3677,7 +3966,10 @@ function showView(name) {
   document.querySelectorAll('#tabbar .tab').forEach((t) => {
     t.classList.toggle('active', t.dataset.view === name);
   });
-  if (name === 'feed') renderFeed();
+  if (name === 'feed') {
+    renderFeed();
+    backfillSearchIndex(); // progressive, quota-friendly
+  }
   if (name === 'calendar') renderCalendar();
   if (name === 'streak') renderStreak();
   if (name === 'entry') {
@@ -3719,7 +4011,31 @@ function wireChrome() {
   });
   $('#feed-search').addEventListener('input', (e) => {
     state.feedQuery = e.target.value;
+    renderFeed(); // instant: local index, no network
+  });
+  $('#search-clear').addEventListener('click', () => {
+    state.feedQuery = '';
+    $('#feed-search').value = '';
     renderFeed();
+    $('#feed-search').focus();
+  });
+  document.querySelectorAll('#search-chips .search-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      state.feedQuery = chip.dataset.q;
+      $('#feed-search').value = chip.dataset.q;
+      renderFeed();
+    });
+  });
+  document.querySelectorAll('#search-sort .sort-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.searchSort = btn.dataset.sort;
+      LS.set('searchSort', state.searchSort);
+      renderFeed();
+    });
+  });
+  $('#search-to-jump').addEventListener('click', () => {
+    showView('entry');
+    openJumpSheet();
   });
   $('#prev-month').addEventListener('click', () => shiftMonth(-1));
   $('#next-month').addEventListener('click', () => shiftMonth(1));
@@ -3745,8 +4061,23 @@ function wireChrome() {
   });
   document.addEventListener('selectionchange', () => {
     if ($('#view-entry').hidden) return;
+    // Selection moves broadcast even without typing, in both
+    // directions; leaving the editor broadcasts caret:null.
     const caret = currentLocalCaret();
-    if (caret) { state.localCaret = caret; broadcastPresenceSoon(); }
+    if (JSON.stringify(caret) !== JSON.stringify(state.localCaret)) {
+      state.localCaret = caret;
+      broadcastPresenceSoon();
+    }
+  });
+  document.addEventListener('focusout', (e) => {
+    if ($('#view-entry').hidden) return;
+    const to = e.relatedTarget;
+    const stillWriting = to && (to.id === 'entry-title' ||
+      (to.classList && to.classList.contains('block-text')));
+    if (!stillWriting && state.localCaret) {
+      state.localCaret = null;
+      broadcastPresenceSoon();
+    }
   });
   window.addEventListener('resize', scheduleRemoteCaretRender);
   window.addEventListener('scroll', scheduleRemoteCaretRender,
@@ -4020,6 +4351,9 @@ async function startApp() {
       renderStreakChip();
     }
   } catch (err) { console.warn('index load failed', err); }
+  loadRemoteSearchIndex().then(() => {
+    setTimeout(() => backfillSearchIndex(), 4000);
+  });
 
   // Any locally dirty days from previous sessions sync in the background.
   LS.keys('dirty:')

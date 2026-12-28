@@ -539,11 +539,14 @@
    * and when — drives the gentle "יפעת כותבת עכשיו…" presence line.
    * Returns {author, updatedAt} or null.
    */
-  function remoteActivity(base, remote, selfAuthor) {
+  function remoteActivity(base, remote, selfAuthor, includeSelf) {
     if (!remote) return null;
     var best = null;
     function consider(author, updatedAt) {
-      if (!author || author === selfAuthor) return;
+      // includeSelf: a change by my own author that arrived from
+      // Drive/P2P came from my OTHER device — its typing/caret must
+      // show exactly like the other author's (symmetric presence).
+      if (!author || (author === selfAuthor && !includeSelf)) return;
       if (!best || (updatedAt || 0) > best.updatedAt) {
         best = { author: author, updatedAt: updatedAt || 0 };
       }
@@ -928,6 +931,26 @@
       }
     }
     return { caret: caret, typing: !!p.typing, ts: Number(p.ts) || 0 };
+  }
+
+  /**
+   * Caret flag / typing pill labels, symmetric in both directions:
+   * Zak typing -> Yifat sees orange flag "זאק" + "זאק מקליד…";
+   * Yifat typing -> Zak sees pink "יפעת" + "יפעת מקלידה…".
+   * Same author on a second device is labelled "זאק · מכשיר נוסף"
+   * so it never looks like your own caret.
+   */
+  function caretFlagLabel(author, selfAuthor, names) {
+    var name = (names && names[author]) || author;
+    return author === selfAuthor ? name + ' · מכשיר נוסף' : name;
+  }
+  function typingLabel(author, selfAuthor, names) {
+    var verbs = { zak: 'מקליד', yifat: 'מקלידה' };
+    var name = (names && names[author]) || author;
+    var verb = verbs[author] || 'מקליד/ה';
+    return author === selfAuthor
+      ? name + ' ' + verb + ' במכשיר נוסף…'
+      : name + ' ' + verb + '…';
   }
 
   /** Drive quota / rate-limit error? (429, or 403 with a quota reason.) */
@@ -1612,32 +1635,933 @@
     return out;
   }
 
+  /* ---------------- smart local search ("AI-style", on-device) ----------------
+   * Zak asked for "חיפוש עם AI": words / dates / topics. There is no
+   * backend, no API key and no cloud model by design — journal text
+   * must never leave the couple's Drive/devices. So this is the best
+   * honest on-device equivalent: a full-text index (search-index.json
+   * in the journal folder + a local copy), Hebrew-aware tokenization
+   * and stemming, fuzzy matching, a family-journal topic/synonym
+   * dictionary, natural-language date/topic parsing and TF-IDF-ish
+   * ranking with highlighted snippets. The UI calls it "חיפוש חכם"
+   * and says plainly that it runs on the device. */
+
+  var SEARCH_STOPWORDS = {};
+  ('של את על עם לא זה זאת היה הייתה היו אני אנחנו הוא היא כי גם או אם ' +
+   'מה כל יש אין אל מן בין אבל אז רק עוד כבר אחרי לפני אצל לה לו בה בו ' +
+   'הם הן אתם אנחנו שלי שלנו שלו שלה שלהם להיות ישנו')
+    .split(' ').forEach(function (w) {
+      SEARCH_STOPWORDS[normalizeSearchText(w)] = true;
+    });
+
+  /* Topic expansion: query word -> related words a family journal
+   * actually uses. Keys and values are matched after stemming too. */
+  var SEARCH_TOPICS = [
+    { label: 'הילדים', terms: ['ילדים', 'ילד', 'גרגיר', 'אמרי', 'תינוק',
+      'בן', 'ילדה', 'קטנים', 'משחק', 'גן', 'בית ספר'] },
+    { label: 'גרגיר', terms: ['גרגיר'] },
+    { label: 'אמרי', terms: ['אמרי', 'אמרי יהודה', 'תינוק'] },
+    { label: 'טיול', terms: ['טיול', 'טיילנו', 'יצאנו', 'נסענו', 'טבע',
+      'יער', 'הר', 'שביל', 'פארק', 'גן', 'נחל', 'מעיין', 'קמפינג',
+      'חופשה', 'צימר', 'מלון'] },
+    { label: 'ים', terms: ['ים', 'חוף', 'שחינו', 'שחייה', 'גלים', 'חול',
+      'מציל', 'שמשייה'] },
+    { label: 'שבת', terms: ['שבת', 'שישי', 'קידוש', 'חלה', 'נרות',
+      'ארוחת שבת', 'מנוחה'] },
+    { label: 'חגים', terms: ['חג', 'פסח', 'סוכות', 'חנוכה', 'פורים',
+      'שבועות', 'ראש השנה', 'יום כיפור', 'סדר', 'מצה', 'סוכה',
+      'חנוכייה', 'תחפושת'] },
+    { label: 'בית', terms: ['בית', 'סלון', 'מטבח', 'מרפסת', 'גינה',
+      'סידרנו', 'ניקינו', 'שיפוץ', 'רהיטים'] },
+    { label: 'עבודה', terms: ['עבודה', 'משרד', 'פגישה', 'פרויקט',
+      'בוס', 'קולגות', 'מחשב', 'קוד'] },
+    { label: 'חתונה', terms: ['חתונה', 'חופה', 'טבעת', 'שמלה', 'אולם',
+      'ריקודים', 'הצעה'] },
+    { label: 'לידה', terms: ['לידה', 'ילדתי', 'ילדה', 'בית חולים',
+      'צירים', 'מיילדת', 'תינוק', 'נולד'] },
+    { label: 'חולי', terms: ['חולה', 'חולי', 'חום', 'רופא', 'כאב',
+      'כואב', 'תרופה', 'שפעת', 'הצטננות', 'בית חולים'] },
+    { label: 'אוכל', terms: ['אוכל', 'בישלנו', 'בישול', 'ארוחה',
+      'פיצה', 'פסטה', 'סלט', 'עוגה', 'קפה', 'מסעדה', 'טעים'] },
+    { label: 'משפחה', terms: ['משפחה', 'אמא', 'אבא', 'סבא', 'סבתא',
+      'אח', 'אחות', 'הורים', 'דוד', 'דודה'] },
+    { label: 'אהבה', terms: ['אהבה', 'אוהב', 'אוהבת', 'חיבוק', 'נשיקה',
+      'רומנטי', 'דייט', 'יחד'] },
+    { label: 'שינה', terms: ['שינה', 'ישנו', 'נרדם', 'נרדמה', 'לילה',
+      'התעורר', 'עייפים', 'חלום'] },
+    { label: 'גשם', terms: ['גשם', 'חורף', 'קר', 'מעיל', 'מטרייה',
+      'שלוליות', 'סערה'] },
+    { label: 'קיץ', terms: ['קיץ', 'חם', 'שמש', 'ים', 'בריכה', 'גלידה',
+      'מזגן'] },
+  ];
+
+  /** Normalize for search: niqqud off, final letters folded, lower. */
   function normalizeSearchText(s) {
     return String(s || '').toLowerCase()
-      .replace(/[֑-ׇ]/g, '') // niqqud
+      .replace(/[֑-ׇ]/g, '') // niqqud + cantillation
+      .replace(/ך/g, 'כ').replace(/ם/g, 'מ').replace(/ן/g, 'נ')
+      .replace(/ף/g, 'פ').replace(/ץ/g, 'צ')
+      .replace(/[׳״'’]/g, '')
       .replace(/\s+/g, ' ').trim();
   }
 
+  /** Split into search tokens (Hebrew/Latin/digits), keeping order. */
+  function searchTokens(s) {
+    return normalizeSearchText(s)
+      .split(/[^א-תa-z0-9]+/).filter(Boolean);
+  }
+
   /**
-   * Feed search over index summaries (+ optional loaded entry texts).
-   * Every query term must match title, date, author (id or Hebrew name)
-   * or text. Returns matching dates, newest first.
+   * Light Hebrew stemming: strip common prefixes (ה/ו/ב/ל/מ/ש/כ and
+   * two-letter combos וה/וב/ול/מה/שה/כש/לב) and suffixes
+   * (ים/ות/ה/י/ך/נו/כם/הם/תי/נו) when a real stem remains.
+   * Deliberately conservative: short words are left alone.
+   */
+  function stemToken(token) {
+    var t = normalizeSearchText(token);
+    if (t.length <= 2) return t;
+    // Up to two prefix letters (בבוקר -> בוקר -> וקר, matching בוקר;
+    // לים/הים -> ים). Known roots that merely start with a prefix
+    // letter are left alone.
+    var roots = ['בית', 'בוקר', 'לילה', 'מימ', 'שבת', 'הורימ', 'ילד'];
+    for (var p = 0; p < 2; p++) {
+      if (roots.indexOf(t) !== -1 || t.length < 3) break;
+      var two = t.slice(0, 2);
+      if (['וה', 'וב', 'ול', 'ומ', 'מה', 'שה', 'כש', 'לב', 'בה', 'לה']
+          .indexOf(two) !== -1 && t.length >= 5) {
+        t = t.slice(2);
+      } else if ('הובלמשכ'.indexOf(t[0]) !== -1 && t.length - 1 >= 2) {
+        t = t.slice(1);
+      } else break;
+    }
+    var suffixes = ['יות', 'ימ', 'ות', 'נו', 'כמ', 'המ', 'תי', 'ה', 'י'];
+    for (var i = 0; i < suffixes.length; i++) {
+      var suf = suffixes[i];
+      if (t.length - suf.length >= 3 && t.slice(-suf.length) === suf) {
+        t = t.slice(0, -suf.length);
+        break;
+      }
+    }
+    return t;
+  }
+
+  /** Levenshtein distance, capped (returns cap+1 when exceeded). */
+  function editDistance(a, b, cap) {
+    cap = cap == null ? 2 : cap;
+    if (Math.abs(a.length - b.length) > cap) return cap + 1;
+    var prev = [], cur = [], i, j;
+    for (j = 0; j <= b.length; j++) prev[j] = j;
+    for (i = 1; i <= a.length; i++) {
+      cur[0] = i;
+      var rowMin = cur[0];
+      for (j = 1; j <= b.length; j++) {
+        cur[j] = Math.min(
+          prev[j] + 1, cur[j - 1] + 1,
+          prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        if (cur[j] < rowMin) rowMin = cur[j];
+      }
+      if (rowMin > cap) return cap + 1;
+      var tmp = prev; prev = cur; cur = tmp;
+    }
+    return prev[b.length];
+  }
+
+  /** How well one query token matches one document token: 0..1. */
+  function tokenMatchScore(queryToken, docToken) {
+    var q = normalizeSearchText(queryToken);
+    var d = normalizeSearchText(docToken);
+    if (!q || !d) return 0;
+    if (q === d) return 1;
+    var qs = stemToken(q), ds = stemToken(d);
+    if (qs === ds && qs.length >= 2) return 0.92;
+    if (q.length >= 3 && d.indexOf(q) === 0) return 0.82;
+    if (qs.length >= 3 && ds.indexOf(qs) === 0) return 0.78;
+    if (q.length >= 4) {
+      var dist = editDistance(qs, ds, 2);
+      if (dist === 1) return 0.72;
+      if (dist === 2 && q.length >= 7) return 0.58;
+    }
+    return 0;
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  /* ---- search index document (search-index.json in Drive) ---- */
+
+  function emptySearchIndex() {
+    return { version: 1, updatedAt: 0, entries: {} };
+  }
+
+  /** One search document from an entry (or a tombstone when empty). */
+  function searchDocFromEntry(entry, nowMs) {
+    if (!entry || !entry.date) return null;
+    var summary = indexSummary(entry);
+    if (!summary) {
+      return { date: entry.date, deleted: true,
+        updatedAt: entry.updatedAt || 0, indexedAt: nowMs || 0 };
+    }
+    var text = (entry.blocks || [])
+      .filter(function (b) { return b.type === 'text'; })
+      .map(function (b) { return runsToText(b.runs); })
+      .join('\n').trim();
+    return {
+      date: entry.date,
+      title: summary.title,
+      text: text,
+      authors: summary.authors,
+      photoCount: summary.photoCount,
+      audioCount: summary.audioCount,
+      hasPhotos: summary.photoCount > 0,
+      hasVoice: summary.audioCount > 0,
+      reactions: summary.reactions,
+      cover: summary.cover,
+      updatedAt: summary.updatedAt,
+      indexedAt: nowMs || 0,
+    };
+  }
+
+  function sanitizeSearchIndex(raw) {
+    var out = emptySearchIndex();
+    if (!raw || typeof raw !== 'object') return out;
+    out.updatedAt = Number(raw.updatedAt) || 0;
+    var entries = raw.entries && typeof raw.entries === 'object'
+      ? raw.entries : {};
+    Object.keys(entries).forEach(function (date) {
+      var d = entries[date];
+      if (!d || typeof d !== 'object') return;
+      if (d.deleted) {
+        out.entries[date] = { date: date, deleted: true,
+          updatedAt: Number(d.updatedAt) || 0,
+          indexedAt: Number(d.indexedAt) || 0 };
+        return;
+      }
+      out.entries[date] = {
+        date: date,
+        title: typeof d.title === 'string' ? d.title : '',
+        text: typeof d.text === 'string' ? d.text.slice(0, 200000) : '',
+        authors: Array.isArray(d.authors)
+          ? d.authors.filter(function (a) { return typeof a === 'string'; })
+          : [],
+        photoCount: Number(d.photoCount) || 0,
+        audioCount: Number(d.audioCount) || 0,
+        hasPhotos: !!d.hasPhotos || Number(d.photoCount) > 0,
+        hasVoice: !!d.hasVoice || Number(d.audioCount) > 0,
+        reactions: (d.reactions && typeof d.reactions === 'object')
+          ? d.reactions : {},
+        cover: typeof d.cover === 'string' ? d.cover : null,
+        updatedAt: Number(d.updatedAt) || 0,
+        indexedAt: Number(d.indexedAt) || 0,
+      };
+    });
+    return out;
+  }
+
+  function applyEntryToSearchIndex(index, entry, nowMs) {
+    var next = sanitizeSearchIndex(index);
+    var doc = searchDocFromEntry(entry, nowMs);
+    if (doc) next.entries[doc.date] = doc;
+    next.updatedAt = Math.max(next.updatedAt, nowMs || 0);
+    return next;
+  }
+
+  /** Merge two search indexes; per date the newer doc wins. */
+  function mergeSearchIndex(a, b) {
+    var out = emptySearchIndex();
+    [sanitizeSearchIndex(a), sanitizeSearchIndex(b)].forEach(function (idx) {
+      out.updatedAt = Math.max(out.updatedAt, idx.updatedAt);
+      Object.keys(idx.entries).forEach(function (date) {
+        var cur = out.entries[date], cand = idx.entries[date];
+        var curKey = cur ? Math.max(cur.updatedAt || 0, cur.indexedAt || 0) : -1;
+        var candKey = Math.max(cand.updatedAt || 0, cand.indexedAt || 0);
+        if (!cur || candKey >= curKey) out.entries[date] = cand;
+      });
+    });
+    return out;
+  }
+
+  /**
+   * Which days still need (re)indexing, newest first, capped.
+   * summaries: index.entries; searchIndex: current search docs.
+   */
+  function planSearchBackfill(summaries, searchIndex, limit) {
+    summaries = summaries || {};
+    // No sanitize copy here: this runs per keystroke over ~1,100 docs.
+    // The index is ours (sanitized on load/merge); guard field access.
+    var docs = (searchIndex && searchIndex.entries) || {};
+    return Object.keys(summaries).sort().reverse().filter(function (date) {
+      var doc = docs[date];
+      if (!doc || doc.deleted) return true;
+      return (doc.updatedAt || 0) < (summaries[date].updatedAt || 0);
+    }).slice(0, limit == null ? 10 : limit);
+  }
+
+  /* ---- natural-language query parsing ---- */
+
+  var SEARCH_SEASONS = {
+    'אביב': [3, 5], 'קיץ': [6, 8], 'סתיו': [9, 11], 'חורף': [12, 2],
+  };
+
+  function seasonRange(name, year) {
+    var r = SEARCH_SEASONS[name];
+    if (!r) return null;
+    if (name === 'חורף') {
+      // Winter of `year` = Dec(year-1)..Feb(year), the one ending then.
+      return { from: (year - 1) + '-12-01',
+        to: toISODate(new Date(year, 2, 0, 12)) };
+    }
+    return { from: year + '-' + pad(r[0]) + '-01',
+      to: toISODate(new Date(year, r[1], 0, 12)) };
+  }
+
+  function monthRange(year, month1) {
+    return { from: year + '-' + pad(month1) + '-01',
+      to: toISODate(new Date(year, month1, 0, 12)) };
+  }
+
+  /**
+   * Parse a free-text query into terms + filters + date range + topics.
+   * Understands e.g. "ים בקיץ שעבר", "בפברואר 2024", "לפני שנה",
+   * "ט׳ בחודש", "ימי הולדת", "כשאמרי נולד", "השבוע הראשון של אמרי",
+   * "גרגיר בן שנה", "עם תמונות", author names, quoted phrases, OR (או).
+   */
+  function parseSmartQuery(query, today, authorNames) {
+    today = today || todayISO();
+    authorNames = authorNames || { zak: 'זאק', yifat: 'יפעת' };
+    var raw = String(query || '');
+    var parsed = {
+      raw: raw, phrases: [], groups: [[]], filters: {},
+      dateRange: null, topics: [], reasons: [],
+    };
+    var s = ' ' + normalizeSearchText(raw) + ' ';
+
+    // Quoted phrases first (straight or Hebrew quotes).
+    s = s.replace(/["״]([^"״]+)["״]/g, function (_, p) {
+      var phrase = normalizeSearchText(p);
+      if (phrase) parsed.phrases.push(phrase);
+      return ' ';
+    });
+
+    function setRange(range, label) {
+      if (!range) return;
+      if (!parsed.dateRange) {
+        parsed.dateRange = { from: range.from, to: range.to, label: label };
+      } else {
+        // Intersect multiple date hints.
+        parsed.dateRange.from = parsed.dateRange.from > range.from
+          ? parsed.dateRange.from : range.from;
+        parsed.dateRange.to = parsed.dateRange.to < range.to
+          ? parsed.dateRange.to : range.to;
+        parsed.dateRange.label += ' · ' + label;
+      }
+      parsed.reasons.push(label);
+    }
+    function eat(re, fn) {
+      var m = s.match(re);
+      if (!m) return false;
+      fn(m);
+      s = s.replace(re, ' ');
+      return true;
+    }
+    var todayD = parseISODate(today);
+    var thisYear = todayD.getFullYear();
+
+    // Kid life events.
+    KIDS.forEach(function (kid) {
+      var names = [kid.name, kid.fullName].filter(Boolean)
+        .map(normalizeSearchText);
+      names.forEach(function (nm) {
+        eat(new RegExp(' כש?' + nm + ' נולד '), function () {
+          setRange({ from: addDays(kid.birth, -3), to: addDays(kid.birth, 7) },
+            'כש' + kid.name + ' נולד');
+        });
+        eat(new RegExp(' השבוע הראשונ של ' + nm + ' '), function () {
+          var anchor = kid.weekAnchor || kid.birth;
+          setRange({ from: kid.birth, to: addDays(anchor, 6) },
+            'השבוע הראשון של ' + kid.name);
+        });
+        eat(new RegExp(' החודש הראשונ של ' + nm + ' '), function () {
+          setRange({ from: kid.birth,
+            to: addDays(addMonthsClamped(kid.birth, 1), -1) },
+            'החודש הראשון של ' + kid.name);
+        });
+        // "גרגיר בן שנה" / "אמרי בן 7 שבועות" / "גרגיר בן שנתיים"
+        eat(new RegExp(' ' + nm +
+            ' בנ (\\d+)? ?(שנה|שנתיימ|שנימ|חודש|חודשיימ|חודשימ|שבוע|שבועיימ|שבועות) '),
+          function (m) {
+            var n = m[1] ? Number(m[1])
+              : (m[2] === 'שנתיימ' || m[2] === 'חודשיימ' ||
+                 m[2] === 'שבועיימ') ? 2 : 1;
+            var from, to;
+            if (/שנה|שנתיימ|שנימ/.test(m[2])) {
+              from = addMonthsClamped(kid.birth, n * 12);
+              to = addDays(addMonthsClamped(kid.birth, (n + 1) * 12), -1);
+            } else if (/חודש/.test(m[2])) {
+              from = addMonthsClamped(kid.birth, n);
+              to = addDays(addMonthsClamped(kid.birth, n + 1), -1);
+            } else {
+              var anchor2 = kid.weekAnchor || kid.birth;
+              from = addDays(anchor2, n * 7);
+              to = addDays(anchor2, n * 7 + 6);
+            }
+            setRange({ from: from, to: to },
+              kid.name + ' בן ' + (m[1] ? m[1] + ' ' : '') +
+              m[2].replace('שנתיימ', 'שנתיים').replace('חודשיימ', 'חודשיים')
+                .replace('שבועיימ', 'שבועיים'));
+          });
+      });
+    });
+
+    // Anniversary / birthdays.
+    eat(/ (חגיגות ט|חגיגות|חגיגה|יומ חודשי|ט בחודש) /, function () {
+      parsed.filters.anniversary = true;
+      parsed.reasons.push('חגיגות ט׳ בחודש ❤️');
+    });
+    eat(/ (ימי הולדת|יום הולדת) /, function () {
+      parsed.filters.birthday = true;
+      parsed.reasons.push('ימי הולדת 🎂');
+    });
+
+    // Media filters.
+    eat(/ (עמ תמונות|תמונות בלבד) /, function () {
+      parsed.filters.hasPhotos = true;
+      parsed.reasons.push('עם תמונות 🖼');
+    });
+    eat(/ (עמ הקלטות|הקלטות|הקלטה|קוליות) /, function () {
+      parsed.filters.hasVoice = true;
+      parsed.reasons.push('עם הקלטות 🎙');
+    });
+    eat(/ (עמ לייקימ|לייקימ|תגובות|עמ לב) /, function () {
+      parsed.filters.hasReactions = true;
+      parsed.reasons.push('עם לייקים ❤️');
+    });
+
+    eat(/ שבתות /, function () {
+      parsed.filters.weekday = 6;
+      parsed.topics.push('שבת');
+      parsed.reasons.push('שבתות 🕯');
+    });
+
+    // Seasons, optionally "שעבר/האחרון" or a year.
+    Object.keys(SEARCH_SEASONS).forEach(function (name) {
+      eat(new RegExp(' ב?' + normalizeSearchText(name) + ' (שעבר|האחרונ|הקודמ) '), function () {
+        var range = seasonRange(name, thisYear);
+        if (range.from > today) range = seasonRange(name, thisYear - 1);
+        if (range.to >= today && range.from <= today) {
+          range = seasonRange(name, thisYear - 1);
+        }
+        setRange(range, name + ' שעבר');
+      });
+      eat(new RegExp(' ב?' + normalizeSearchText(name) + ' (\\d{4}) '), function (m) {
+        setRange(seasonRange(name, Number(m[1])), name + ' ' + m[1]);
+      });
+      eat(new RegExp(' ב?' + normalizeSearchText(name) + ' '), function () {
+        var range = seasonRange(name, thisYear);
+        if (range.from > today) range = seasonRange(name, thisYear - 1);
+        setRange(range, 'ב' + name);
+        parsed.topics.push(name);
+      });
+    });
+
+    // Gregorian month + optional year: "בפברואר 2024", "פברואר".
+    Object.keys(GREG_MONTH_ALIASES).forEach(function (name) {
+      eat(new RegExp(' ב?' + normalizeSearchText(name) + ' (\\d{4}) '), function (m) {
+        setRange(monthRange(Number(m[1]), GREG_MONTH_ALIASES[name] + 1),
+          name + ' ' + m[1]);
+      });
+    });
+    Object.keys(GREG_MONTH_ALIASES).forEach(function (name) {
+      eat(new RegExp(' ב' + normalizeSearchText(name) + ' '), function () {
+        var month1 = GREG_MONTH_ALIASES[name] + 1;
+        var year = month1 > todayD.getMonth() + 1 ? thisYear - 1 : thisYear;
+        setRange(monthRange(year, month1), 'ב' + name + ' ' + year);
+      });
+    });
+
+    // Hebrew month (most recent): "בשבט", "בטבת תשפ״ז".
+    Object.keys(HEBREW_MONTH_ALIASES).forEach(function (alias) {
+      eat(new RegExp(' ב' + normalizeSearchText(alias) + ' '), function () {
+        var monthName = HEBREW_MONTH_ALIASES[alias];
+        var first = hebrewToISO(1, monthName, null, today);
+        if (first) {
+          // Most recent month start on/before today; if the 1st found
+          // is far back because today is before it this month, the
+          // range still covers that month.
+          setRange({ from: first, to: addDays(first, 29) },
+            'ב' + monthName);
+        }
+      });
+    });
+
+    // Relative periods.
+    eat(/ שנה שעברה /, function () {
+      setRange({ from: (thisYear - 1) + '-01-01',
+        to: (thisYear - 1) + '-12-31' }, 'שנה שעברה');
+    });
+    eat(/ השנה /, function () {
+      setRange({ from: thisYear + '-01-01', to: today }, 'השנה');
+    });
+    eat(/ חודש שעבר /, function () {
+      var d = addMonthsClamped(today, -1);
+      var p = d.split('-').map(Number);
+      setRange(monthRange(p[0], p[1]), 'חודש שעבר');
+    });
+    eat(/ החודש /, function () {
+      setRange({ from: today.slice(0, 7) + '-01', to: today }, 'החודש');
+    });
+    eat(/ שבוע שעבר /, function () {
+      setRange({ from: addDays(today, -13), to: addDays(today, -7) },
+        'שבוע שעבר');
+    });
+    eat(/ השבוע /, function () {
+      setRange({ from: addDays(today, -6), to: today }, 'השבוע');
+    });
+    eat(/ אתמול /, function () {
+      var d = addDays(today, -1);
+      setRange({ from: d, to: d }, 'אתמול');
+    });
+    eat(/ היום /, function () {
+      setRange({ from: today, to: today }, 'היום');
+    });
+    // "לפני שנה / לפני 100 ימים / לפני 3 חודשים" — window around then.
+    eat(/ לפני (?:(\d+) )?(יומ|יומיימ|ימימ|שבוע|שבועיימ|שבועות|חודש|חודשיימ|חודשימ|שנה|שנתיימ|שנימ) /,
+      function (m) {
+        var n = m[1] ? Number(m[1])
+          : (m[2] === 'יומיימ' || m[2] === 'שבועיימ' ||
+             m[2] === 'חודשיימ' || m[2] === 'שנתיימ') ? 2 : 1;
+        var center, halfWindow, label = 'לפני ' +
+          (m[1] ? m[1] + ' ' : '') + m[2]
+            .replace('שנתיימ', 'שנתיים').replace('חודשיימ', 'חודשיים')
+            .replace('שבועיימ', 'שבועיים').replace('יומיימ', 'יומיים')
+            .replace('ימימ', 'ימים').replace('חודשימ', 'חודשים')
+            .replace('שנימ', 'שנים').replace('יומ', 'יום');
+        if (/^יומ|יומיימ|ימימ$/.test(m[2])) {
+          center = addDays(today, -n); halfWindow = Math.max(2, n / 4);
+        } else if (/^שבוע/.test(m[2])) {
+          center = addDays(today, -n * 7); halfWindow = 7;
+        } else if (/^חודש/.test(m[2])) {
+          center = addMonthsClamped(today, -n); halfWindow = 15;
+        } else {
+          center = addMonthsClamped(today, -n * 12); halfWindow = 30;
+        }
+        setRange({ from: addDays(center, -Math.round(halfWindow)),
+          to: addDays(center, Math.round(halfWindow)) }, label);
+      });
+    // Bare year: "ב2024" / "2024".
+    eat(/ ב?(20\d{2}) /, function (m) {
+      setRange({ from: m[1] + '-01-01', to: m[1] + '-12-31' }, m[1]);
+    });
+    // Exact numeric date inside a longer query: "ים 3/2/24".
+    eat(/ (\d{1,2}[\/.\-]\d{1,2}(?:[\/.\-]\d{2,4})?) /, function (m) {
+      var hit = parseJumpDate(m[1], today);
+      if (hit) setRange({ from: hit.date, to: hit.date }, hit.date);
+    });
+
+    // Author filter by name.
+    Object.keys(authorNames).forEach(function (id) {
+      var nm = normalizeSearchText(authorNames[id]);
+      eat(new RegExp(' ' + nm + ' '), function () {
+        parsed.filters.author = id;
+        parsed.reasons.push('נכתב על ידי ' + authorNames[id]);
+      });
+    });
+
+    // Remaining words: OR groups split by "או", stopwords dropped.
+    var words = s.split(/\s+/).filter(Boolean);
+    words.forEach(function (w) {
+      if (w === 'או') { parsed.groups.push([]); return; }
+      if (SEARCH_STOPWORDS[w]) return;
+      parsed.groups[parsed.groups.length - 1].push(w);
+    });
+    parsed.groups = parsed.groups.filter(function (g) { return g.length; });
+    if (!parsed.groups.length && !parsed.phrases.length) parsed.groups = [[]];
+
+    // Topic detection for reasons/expansion.
+    var allTerms = parsed.groups.reduce(function (a, g) {
+      return a.concat(g);
+    }, []);
+    SEARCH_TOPICS.forEach(function (topic) {
+      var hit = allTerms.some(function (t) {
+        return topic.terms.some(function (term) {
+          return tokenMatchScore(t, term) >= 0.9 ||
+            stemToken(t) === stemToken(term);
+        });
+      });
+      if (hit && parsed.topics.indexOf(topic.label) === -1) {
+        parsed.topics.push(topic.label);
+      }
+    });
+    return parsed;
+  }
+
+  var expandCache = {};
+  /** Expansion terms for one query token (itself + topic synonyms). */
+  function expandSearchToken(token) {
+    if (expandCache[token]) return expandCache[token];
+    var out = [{ term: token, weight: 1 }];
+    var seen = {};
+    seen[normalizeSearchText(token)] = true;
+    SEARCH_TOPICS.forEach(function (topic) {
+      var inTopic = topic.terms.some(function (term) {
+        return tokenMatchScore(token, term) >= 0.9 ||
+          stemToken(token) === stemToken(term);
+      });
+      if (!inTopic) return;
+      topic.terms.forEach(function (term) {
+        searchTokens(term).forEach(function (t) {
+          if (!seen[t]) {
+            seen[t] = true;
+            out.push({ term: t, weight: 0.55, topic: topic.label });
+          }
+        });
+      });
+    });
+    expandCache[token] = out;
+    return out;
+  }
+
+  /**
+   * Highlighted snippet as safe segments [{text, mark}] — the caller
+   * builds text nodes + <mark> elements, never innerHTML from entry
+   * text, so a journal entry containing "<script>" stays inert.
+   */
+  function makeSearchSnippet(text, query, maxLen) {
+    maxLen = maxLen || 180;
+    var source = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!source) return [];
+    var termStems = {};
+    (Array.isArray(query) ? query : searchTokens(query)).forEach(
+      function (t) {
+        expandSearchToken(t).forEach(function (e) {
+          termStems[stemToken(e.term)] = true;
+        });
+      });
+    var termStemList = Object.keys(termStems);
+    function snippetHit(token) {
+      var st = stemToken(token);
+      if (termStems[st]) return 1;
+      for (var i = 0; i < termStemList.length; i++) {
+        var q = termStemList[i];
+        if (q.length >= 3 && st.indexOf(q) === 0) return 0.8;
+        if (q.length >= 4 && q[0] === st[0] &&
+            editDistance(q, st, 1) === 1) return 0.72;
+      }
+      return 0;
+    }
+    // Token positions in the original (normalized for matching).
+    var tokenRe = /[א-תa-zA-Z0-9]+/g, m, best = null;
+    var positions = [];
+    while ((m = tokenRe.exec(source))) {
+      positions.push({ start: m.index, end: m.index + m[0].length,
+        token: m[0] });
+    }
+    positions.forEach(function (p) {
+      var score = snippetHit(p.token);
+      if (score >= 0.7 && (!best || score > best.score)) {
+        best = { pos: p, score: score };
+      }
+    });
+    var from = 0, to = Math.min(source.length, maxLen);
+    if (best) {
+      from = Math.max(0, best.pos.start - Math.floor(maxLen / 3));
+      to = Math.min(source.length, from + maxLen);
+      if (to - from < maxLen) from = Math.max(0, to - maxLen);
+    }
+    var slice = source.slice(from, to);
+    var segments = [];
+    var cursor = 0;
+    positions.forEach(function (p) {
+      if (p.end <= from || p.start >= to) return;
+      var hit = snippetHit(p.token) >= 0.7;
+      if (!hit) return;
+      var start = Math.max(p.start, from) - from;
+      var end = Math.min(p.end, to) - from;
+      if (start > cursor) {
+        segments.push({ text: slice.slice(cursor, start), mark: false });
+      }
+      segments.push({ text: slice.slice(start, end), mark: true });
+      cursor = end;
+    });
+    if (cursor < slice.length) {
+      segments.push({ text: slice.slice(cursor), mark: false });
+    }
+    if (from > 0 && segments.length) {
+      segments[0] = { text: '…' + segments[0].text, mark: segments[0].mark };
+    }
+    if (to < source.length && segments.length) {
+      var last = segments[segments.length - 1];
+      segments[segments.length - 1] =
+        { text: last.text + '…', mark: last.mark };
+    }
+    return segments;
+  }
+
+  /**
+   * Ranked smart search over search docs + index summaries.
+   * opts: {today, authorNames, sort:'relevance'|'date', limit,
+   *        texts:{date:text} local overrides}
+   * Returns [{date, score, title, doc, snippet, reasons, reason}].
+   */
+  function smartSearch(searchIndex, summaries, query, opts) {
+    opts = opts || {};
+    var today = opts.today || todayISO();
+    summaries = summaries || {};
+    var docs = sanitizeSearchIndex(searchIndex).entries;
+    var parsed = parseSmartQuery(query, today, opts.authorNames);
+    var dates = {};
+    Object.keys(summaries).forEach(function (d) { dates[d] = true; });
+    Object.keys(docs).forEach(function (d) {
+      if (!docs[d].deleted) dates[d] = true;
+    });
+    var allDates = Object.keys(dates).sort().reverse();
+    var hasQuery = String(query || '').trim().length > 0;
+    if (!hasQuery) {
+      return allDates.map(function (date) {
+        return { date: date, score: 0, reasons: [], reason: '',
+          doc: docs[date] || null, snippet: [] };
+      });
+    }
+
+    // Build searchable docs (summary-only days still match title/date).
+    var docList = allDates.map(function (date) {
+      var doc = docs[date] && !docs[date].deleted ? docs[date] : null;
+      var sum = summaries[date] || {};
+      var text = (opts.texts && opts.texts[date]) ||
+        (doc ? doc.text : '');
+      return {
+        date: date,
+        title: (doc && doc.title) || sum.title || displayTitle('', date),
+        text: text,
+        authors: (doc && doc.authors) || sum.authors || [],
+        photoCount: (doc && doc.photoCount) || sum.photoCount || 0,
+        audioCount: (doc && doc.audioCount) || sum.audioCount || 0,
+        hasPhotos: doc ? doc.hasPhotos : (sum.photoCount || 0) > 0,
+        hasVoice: doc ? doc.hasVoice : (sum.audioCount || 0) > 0,
+        reactions: (doc && doc.reactions) || sum.reactions || {},
+        cover: (doc && doc.cover) || sum.cover || null,
+        updatedAt: (doc && doc.updatedAt) || sum.updatedAt || 0,
+        indexed: !!doc,
+      };
+    });
+
+    // Per-doc stem counts + document frequency for IDF. Built once
+    // per search so as-you-type over ~1,100 entries stays instant:
+    // matching then works on unique stems, never re-tokenizing.
+    var df = {};
+    docList.forEach(function (doc) {
+      // Stem maps cached on the source doc object (identity + version),
+      // so repeat searches while typing skip re-tokenizing the journal.
+      var srcDoc = docs[doc.date];
+      var cacheKey = (doc.updatedAt || 0) + '|' + doc.title.length +
+        '|' + doc.text.length;
+      var cached = srcDoc && srcDoc._stemCache &&
+        srcDoc._stemCache.key === cacheKey ? srcDoc._stemCache : null;
+      if (cached) {
+        doc.titleStems = cached.titleStems;
+        doc.textStems = cached.textStems;
+        doc.allStems = cached.allStems;
+      } else {
+        doc.titleStems = {};
+        doc.textStems = {};
+        searchTokens(doc.title).forEach(function (t) {
+          var st = stemToken(t);
+          doc.titleStems[st] = (doc.titleStems[st] || 0) + 1;
+        });
+        searchTokens(doc.text).forEach(function (t) {
+          var st = stemToken(t);
+          doc.textStems[st] = (doc.textStems[st] || 0) + 1;
+        });
+        var seen = {};
+        Object.keys(doc.titleStems).concat(Object.keys(doc.textStems))
+          .forEach(function (st) { seen[st] = true; });
+        doc.allStems = Object.keys(seen);
+        if (srcDoc && !srcDoc.deleted) {
+          try {
+            Object.defineProperty(srcDoc, '_stemCache', {
+              value: { key: cacheKey, titleStems: doc.titleStems,
+                textStems: doc.textStems, allStems: doc.allStems },
+              enumerable: false, configurable: true, writable: true,
+            });
+          } catch (e) { /* frozen doc: search still works uncached */ }
+        }
+      }
+      doc.allStems.forEach(function (st) { df[st] = (df[st] || 0) + 1; });
+    });
+    var N = Math.max(1, docList.length);
+    function idf(term) {
+      var d = df[stemToken(term)] || 0;
+      return Math.log(1 + N / (1 + d)) + 0.3;
+    }
+
+    var expansions = {}; // query token -> [{term, stem, weight}]
+    parsed.groups.forEach(function (g) {
+      g.forEach(function (t) {
+        expansions[t] = expandSearchToken(t).map(function (e) {
+          return { term: e.term, stem: stemToken(e.term), weight: e.weight };
+        });
+      });
+    });
+    // Fast stem-vs-stem match (both already normalized+stemmed).
+    function stemMatch(qStem, dStem) {
+      if (qStem === dStem) return 0.95;
+      if (qStem.length >= 3 && dStem.indexOf(qStem) === 0) return 0.8;
+      if (qStem.length >= 4 && qStem[0] === dStem[0] &&
+          Math.abs(qStem.length - dStem.length) <= 2) {
+        var dist = editDistance(qStem, dStem, 2);
+        if (dist === 1) return 0.72;
+        if (dist === 2 && qStem.length >= 7) return 0.58;
+      }
+      return 0;
+    }
+
+    function docPassesFilters(doc) {
+      var f = parsed.filters;
+      if (parsed.dateRange &&
+          (doc.date < parsed.dateRange.from ||
+           doc.date > parsed.dateRange.to)) return false;
+      if (f.author && doc.authors.indexOf(f.author) === -1) return false;
+      if (f.hasPhotos && !doc.hasPhotos) return false;
+      if (f.hasVoice && !doc.hasVoice) return false;
+      if (f.hasReactions &&
+          !Object.keys(doc.reactions || {}).length) return false;
+      if (f.anniversary && !anniversaryInfo(doc.date)) return false;
+      if (f.weekday != null &&
+          parseISODate(doc.date).getDay() !== f.weekday) return false;
+      if (f.birthday) {
+        var isB = KIDS.some(function (kid) {
+          var a = kidAge(kid, doc.date);
+          return a && (a.isBirthday || a.isBirthDay);
+        });
+        if (!isB) return false;
+      }
+      return true;
+    }
+
+    var results = [];
+    docList.forEach(function (doc) {
+      if (!docPassesFilters(doc)) return;
+      var score = 0;
+      var matchedTerms = 0;
+      var totalTerms = 0;
+      var groupSatisfied = !parsed.groups.length ||
+        (parsed.groups.length === 1 && !parsed.groups[0].length);
+
+      parsed.groups.forEach(function (group) {
+        var groupOk = group.length > 0;
+        group.forEach(function (qToken) {
+          totalTerms++;
+          var best = 0, tf = 0;
+          expansions[qToken].forEach(function (exp) {
+            // Exact stem: O(1) map hit, the common case.
+            var exactTitle = doc.titleStems[exp.stem] || 0;
+            var exactText = doc.textStems[exp.stem] || 0;
+            if (exactTitle || exactText) {
+              best = Math.max(best, 1 * exp.weight); // synonym hit still counts
+              tf += (exactTitle * 3 + exactText) * exp.weight;
+              return;
+            }
+            // Prefix/fuzzy over unique stems only.
+            doc.allStems.forEach(function (dStem) {
+              var s = stemMatch(exp.stem, dStem);
+              if (s >= 0.7) {
+                best = Math.max(best, s * exp.weight);
+                tf += ((doc.titleStems[dStem] || 0) * 3 +
+                  (doc.textStems[dStem] || 0)) * exp.weight;
+              } else if (s > 0) {
+                best = Math.max(best, s * exp.weight);
+              }
+            });
+          });
+          // Date literal match.
+          if (doc.date.indexOf(qToken) !== -1) best = Math.max(best, 0.9);
+          if (best >= 0.55) {
+            matchedTerms++;
+            score += best * idf(qToken) * (1 + Math.log(1 + tf));
+          } else {
+            groupOk = false;
+          }
+        });
+        if (groupOk) groupSatisfied = true;
+      });
+
+      // Phrases must appear (normalized) in title+text.
+      var phraseOk = !parsed.phrases.length || parsed.phrases.every(
+        function (p) {
+          return normalizeSearchText(doc.title + ' ' + doc.text)
+            .indexOf(p) !== -1;
+        });
+      if (!phraseOk) return;
+      if (parsed.phrases.length) score += 5 * parsed.phrases.length;
+
+      var hasTerms = totalTerms > 0;
+      if (hasTerms && !groupSatisfied) {
+        // Partial match fallback only when at least half the terms hit;
+        // otherwise AND semantics would flood results with noise.
+        if (matchedTerms < Math.ceil(totalTerms / 2)) return;
+        score *= 0.45;
+      }
+      if (!hasTerms && !parsed.phrases.length) score += 1; // filter-only
+      // Gentle recency tiebreak.
+      score += Math.max(0, 1 - diffDays(doc.date, today) / 3650) * 0.15;
+
+      var reasons = parsed.reasons.slice();
+      parsed.topics.forEach(function (t) {
+        var r = 'נושא: ' + t;
+        if (reasons.indexOf(r) === -1) reasons.push(r);
+      });
+      if (parsed.phrases.length) reasons.push('ביטוי מדויק');
+      results.push({
+        date: doc.date, score: score, title: doc.title, doc: doc,
+        reasons: reasons, reason: reasons.join(' · '),
+        snippet: [], matchedTerms: matchedTerms, totalTerms: totalTerms,
+      });
+    });
+
+    if (opts.sort === 'date') {
+      results.sort(function (a, b) {
+        return a.date < b.date ? 1 : a.date > b.date ? -1 : 0;
+      });
+    } else {
+      results.sort(function (a, b) {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.date < b.date ? 1 : -1;
+      });
+    }
+    if (opts.limit) results = results.slice(0, opts.limit);
+    var snippetTerms = [];
+    parsed.groups.forEach(function (g) {
+      g.forEach(function (t) { snippetTerms.push(t); });
+    });
+    parsed.phrases.forEach(function (p) {
+      searchTokens(p).forEach(function (t) { snippetTerms.push(t); });
+    });
+    results.forEach(function (r) {
+      r.snippet = makeSearchSnippet(r.doc.text || r.doc.title, snippetTerms);
+      delete r.doc.titleStems; delete r.doc.textStems; delete r.doc.allStems;
+    });
+    return results;
+  }
+
+  /**
+   * Back-compat wrapper: dates matching the query, newest first for
+   * empty query; ranked order otherwise.
    */
   function searchEntries(entries, query, texts, authorNames) {
-    entries = entries || {}; texts = texts || {}; authorNames = authorNames || {};
-    var terms = normalizeSearchText(query).split(' ').filter(Boolean);
-    var dates = Object.keys(entries).sort().reverse();
-    if (!terms.length) return dates;
-    return dates.filter(function (date) {
-      var s = entries[date] || {};
-      var hay = normalizeSearchText([
-        s.title || '', date,
-        (s.authors || []).join(' '),
-        (s.authors || []).map(function (a) { return authorNames[a] || ''; }).join(' '),
-        texts[date] || '',
-      ].join(' '));
-      return terms.every(function (t) { return hay.indexOf(t) !== -1; });
+    var fakeIndex = emptySearchIndex();
+    Object.keys(texts || {}).forEach(function (date) {
+      fakeIndex.entries[date] = {
+        date: date, title: (entries[date] || {}).title || '',
+        text: texts[date] || '',
+        authors: (entries[date] || {}).authors || [],
+        updatedAt: (entries[date] || {}).updatedAt || 0,
+      };
     });
+    return smartSearch(fakeIndex, entries, query,
+      { texts: texts, authorNames: authorNames })
+      .map(function (r) { return r.date; });
   }
 
   var STREAK_MILESTONES = [7, 30, 100, 365, 1000];
@@ -3149,6 +4073,7 @@
     formatDurationMs: formatDurationMs, formatSyncOk: formatSyncOk,
     formatDiagnostics: formatDiagnostics,
     sanitizePresence: sanitizePresence,
+    caretFlagLabel: caretFlagLabel, typingLabel: typingLabel,
     isQuotaError: isQuotaError,
     POLL_ACTIVE_MS: POLL_ACTIVE_MS, POLL_IDLE_MS: POLL_IDLE_MS,
     peerKey: peerKey, signalFileName: signalFileName,
@@ -3162,6 +4087,19 @@
     contentUpdatedAt: contentUpdatedAt, needsReadMark: needsReadMark,
     onThisDay: onThisDay, searchEntries: searchEntries,
     normalizeSearchText: normalizeSearchText,
+    searchTokens: searchTokens, stemToken: stemToken,
+    editDistance: editDistance, tokenMatchScore: tokenMatchScore,
+    escapeHtml: escapeHtml, SEARCH_TOPICS: SEARCH_TOPICS,
+    emptySearchIndex: emptySearchIndex,
+    searchDocFromEntry: searchDocFromEntry,
+    sanitizeSearchIndex: sanitizeSearchIndex,
+    applyEntryToSearchIndex: applyEntryToSearchIndex,
+    mergeSearchIndex: mergeSearchIndex,
+    planSearchBackfill: planSearchBackfill,
+    parseSmartQuery: parseSmartQuery,
+    expandSearchToken: expandSearchToken,
+    makeSearchSnippet: makeSearchSnippet,
+    smartSearch: smartSearch,
     STREAK_MILESTONES: STREAK_MILESTONES, streakMilestone: streakMilestone,
     formatAudioDuration: formatAudioDuration,
     caretFlagPlacement: caretFlagPlacement, pickCaretRect: pickCaretRect,

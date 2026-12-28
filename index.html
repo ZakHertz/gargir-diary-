@@ -105,7 +105,30 @@
   <!-- ===== Feed ===== -->
   <section id="view-feed" class="view" hidden>
     <h2 class="view-title">רשומות</h2>
-    <input id="feed-search" type="search" placeholder="חיפוש ברשומות…" aria-label="חיפוש ברשומות" autocomplete="off">
+    <div class="search-box">
+      <span class="search-icon" aria-hidden="true">🔍</span>
+      <input id="feed-search" type="search"
+        placeholder="חיפוש חכם: מילה, נושא או תאריך… (למשל: ים בקיץ שעבר)"
+        aria-label="חיפוש חכם ברשומות" autocomplete="off">
+      <button id="search-clear" class="search-clear" hidden
+        aria-label="ניקוי חיפוש">✕</button>
+    </div>
+    <div id="search-chips" class="search-chips" aria-label="חיפושים מוצעים">
+      <button class="search-chip" data-q="הילדים">👶 הילדים</button>
+      <button class="search-chip" data-q="טיולים">🥾 טיולים</button>
+      <button class="search-chip" data-q="שבתות">🕯 שבתות</button>
+      <button class="search-chip" data-q="חגיגות ט׳">❤️ חגיגות ט׳</button>
+      <button class="search-chip" data-q="עם תמונות">🖼 עם תמונות</button>
+      <button class="search-chip" data-q="ימי הולדת">🎂 ימי הולדת</button>
+    </div>
+    <div class="search-meta">
+      <span id="search-status" class="search-status"></span>
+      <span class="search-sort" id="search-sort" hidden>
+        <button data-sort="relevance" class="sort-btn">רלוונטיות</button>
+        <button data-sort="date" class="sort-btn">תאריך</button>
+      </span>
+      <button id="search-to-jump" class="search-link">קפיצה לתאריך 📅</button>
+    </div>
     <div id="feed-memory" class="memory-card" hidden></div>
     <div id="feed-list"></div>
     <button id="feed-more" class="action-btn wide" hidden>עוד רשומות</button>

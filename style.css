@@ -876,3 +876,51 @@ body.lb-open { overflow: hidden; }
 @keyframes skel-shine { to { background-position: -200% 0; } }
 @media (prefers-reduced-motion: reduce) { .skel { animation: none; } }
 body.jump-open { overflow: hidden; }
+
+/* Smart search */
+.search-box {
+  display: flex; align-items: center; gap: 8px;
+  background: var(--surface); border: 1.5px solid var(--border);
+  border-radius: 999px; padding: 4px 16px; margin-bottom: 10px;
+}
+.search-box:focus-within { border-color: var(--accent); }
+.search-icon { font-size: 17px; flex: none; }
+#feed-search {
+  flex: 1; min-width: 0; background: transparent; border: none;
+  padding: 10px 0; margin: 0; outline: none; color-scheme: dark;
+  font-size: 16px;
+}
+.search-clear {
+  flex: none; background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 999px; width: 28px; height: 28px; color: var(--muted);
+}
+.search-chips {
+  display: flex; gap: 8px; overflow-x: auto; padding-bottom: 8px;
+  scrollbar-width: none;
+}
+.search-chips::-webkit-scrollbar { display: none; }
+.search-chip {
+  flex: none; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 999px; padding: 7px 14px; font-size: 14px; color: var(--text);
+}
+.search-chip:active { border-color: var(--accent); }
+.search-meta {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.search-status { font-size: 12.5px; color: var(--muted); }
+.search-sort { display: inline-flex; gap: 4px; margin-inline-start: auto; }
+.sort-btn {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 999px; padding: 4px 12px; font-size: 13px; color: var(--muted);
+}
+.sort-btn.active { color: var(--text); border-color: var(--accent); }
+.search-link {
+  background: none; border: none; color: var(--accent);
+  font-size: 13px; padding: 4px 0;
+}
+.feed-reason { font-size: 12.5px; color: var(--accent); margin: 8px 0 0; }
+.feed-excerpt mark {
+  background: rgba(245, 166, 35, 0.35); color: inherit;
+  border-radius: 3px; padding: 0 1px;
+}
