@@ -1683,11 +1683,51 @@
    * last non-empty rect. Falls back when the range reports nothing
    * (empty paragraph).
    */
-  function pickCaretRect(rects, fallback) {
+  function pickCaretRect(rects, fallback, opts) {
     var list = Array.prototype.slice.call(rects || [])
       .filter(function (r) { return r && r.height > 0; });
     if (!list.length) return fallback || null;
+    // Soft-wrap boundary: a collapsed range can report end-of-line-N
+    // and start-of-line-N+1 rects. Mid-text the caret sits before the
+    // next character (start of line N+1, last rect); at the very end
+    // of the text it sits after the last character (end of line N,
+    // first rect) — picking last there put the caret a line too low.
+    if (opts && opts.atEnd) return list[0];
     return list[list.length - 1];
+  }
+
+  /** Map a plain-text offset onto text-node lengths (author runs split
+   *  a paragraph into several nodes). Clamps beyond-end to the end. */
+  function locateTextOffset(lengths, offset) {
+    offset = Math.max(0, Number(offset) || 0);
+    var remaining = offset;
+    for (var i = 0; i < lengths.length; i++) {
+      if (remaining <= lengths[i]) return { index: i, offset: remaining };
+      remaining -= lengths[i];
+    }
+    if (!lengths.length) return null;
+    return { index: lengths.length - 1,
+      offset: lengths[lengths.length - 1] };
+  }
+
+  /** Title-input caret x (viewport): RTL right-aligned text, measured
+   *  width of text before caret, clamped inside the input, scroll-aware. */
+  function titleCaretLeft(o) {
+    var left = o.inputRight - (o.padRight || 0) - (o.textWidth || 0) +
+      (o.scrollLeft || 0);
+    return Math.max(o.inputLeft + 2,
+      Math.min(left, o.inputRight - (o.padLeft || 0) - 2));
+  }
+
+  /** Overlay position inside host from a viewport caret rect. */
+  function caretOverlayPosition(rect, hostRect, flagWidth) {
+    var left = rect.left - hostRect.left;
+    var top = rect.top - hostRect.top;
+    var place = caretFlagPlacement(left, hostRect.width, flagWidth);
+    return {
+      left: left, top: top, height: Math.max(rect.height || 0, 18),
+      flagLeft: place.flagLeft, flip: place.flip, below: top < 26,
+    };
   }
 
   /* ---------------- Google Photos Picker ----------------
@@ -2513,8 +2553,12 @@
    * age then. Before birth a kid is simply not shown. */
   var KIDS = [
     { name: 'גרגיר', birth: '2025-04-07', unit: 'years' },
-    { name: 'אמרי', fullName: 'אמרי יהודה', birth: '2026-11-08',
-      unit: 'weeks' },
+    // Amri born after sunset Sat 7 Nov 2026 (Sunday by Hebrew
+    // reckoning). Birthday is Gregorian 7/11 like everything else —
+    // only the couple's monthly anniversary is Hebrew. Week counting
+    // is anchored to Sunday 8 Nov, so Mon 28 Dec = 7 weeks and a day.
+    { name: 'אמרי', fullName: 'אמרי יהודה', birth: '2026-11-07',
+      weekAnchor: '2026-11-08', unit: 'weeks' },
   ];
 
   function hebrewCount(n, one, two, many) {
@@ -2532,7 +2576,8 @@
       (d.getMonth() - b.getMonth()) - (d.getDate() < b.getDate() ? 1 : 0);
     var years = Math.floor(totalMonths / 12);
     var months = totalMonths % 12;
-    var weeks = Math.floor(days / 7);
+    var weekDays = diffDays(kid.weekAnchor || kid.birth, iso);
+    var weeks = Math.max(0, Math.floor(weekDays / 7));
     var isBirthday = days > 0 && d.getMonth() === b.getMonth() &&
       d.getDate() === b.getDate();
     var label;
@@ -2540,9 +2585,10 @@
       label = kid.name + ' נולד היום 🎉';
     } else if (kid.unit === 'weeks') {
       // Weeks AND remaining days (Zak: "אמרי בן 7 שבועות ויום!!" —
-      // born Sunday 8 Nov 2026, so Mon 28 Dec is 7w1d, not 7w flat).
-      var remDays = days % 7;
-      if (days < 7) {
+      // week anchor Sunday 8 Nov 2026; before first exact week
+      // count plain days since birth (8/11 = בן יום).
+      var remDays = weekDays % 7;
+      if (weekDays < 7) {
         label = kid.name + ' בן ' +
           hebrewCount(days, 'יום', 'יומיים', 'ימים');
       } else {
@@ -2566,7 +2612,7 @@
       kid: kid, days: days, weeks: weeks, years: years, months: months,
       totalMonths: totalMonths, label: label,
       isBirthDay: days === 0, isBirthday: isBirthday,
-      isExactWeek: days > 0 && days % 7 === 0,
+      isExactWeek: weekDays > 0 && weekDays % 7 === 0,
     };
   }
 
@@ -3119,6 +3165,8 @@
     STREAK_MILESTONES: STREAK_MILESTONES, streakMilestone: streakMilestone,
     formatAudioDuration: formatAudioDuration,
     caretFlagPlacement: caretFlagPlacement, pickCaretRect: pickCaretRect,
+    locateTextOffset: locateTextOffset, titleCaretLeft: titleCaretLeft,
+    caretOverlayPosition: caretOverlayPosition,
     parseDurationMs: parseDurationMs, parsePickerSession: parsePickerSession,
     parsePickerMediaItems: parsePickerMediaItems,
     pickerDownloadUrl: pickerDownloadUrl,

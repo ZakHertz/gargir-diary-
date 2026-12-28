@@ -1076,10 +1076,13 @@ function renderRemoteCaret() {
     ctx.font = cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
     const textW = ctx.measureText(
       titleEl.value.slice(0, rc.caret.offset)).width;
-    const pad = parseFloat(cs.paddingRight) || 0;
     rect = {
-      left: Math.max(inputRect.left + 2,
-        inputRect.right - pad - textW),
+      left: L.titleCaretLeft({
+        inputLeft: inputRect.left, inputRight: inputRect.right,
+        padRight: parseFloat(cs.paddingRight) || 0,
+        padLeft: parseFloat(cs.paddingLeft) || 0,
+        textWidth: textW, scrollLeft: titleEl.scrollLeft || 0,
+      }),
       top: inputRect.top + 8,
       height: Math.max(18, inputRect.height - 16),
     };
@@ -1089,20 +1092,19 @@ function renderRemoteCaret() {
     const div = wrap && wrap.querySelector('.block-text');
     if (!div) { el.hidden = true; return; }
     const range = document.createRange();
-    let remaining = rc.caret.offset, placed = false;
+    const nodes = [];
     const walker = document.createTreeWalker(div, NodeFilter.SHOW_TEXT);
     let node;
-    while ((node = walker.nextNode())) {
-      if (remaining <= node.length) {
-        range.setStart(node, remaining);
-        range.collapse(true);
-        placed = true;
-        break;
-      }
-      remaining -= node.length;
-    }
-    if (!placed) { range.selectNodeContents(div); range.collapse(false); }
-    rect = L.pickCaretRect(range.getClientRects(), null);
+    while ((node = walker.nextNode())) nodes.push(node);
+    const loc = L.locateTextOffset(nodes.map((n) => n.length),
+      rc.caret.offset);
+    if (loc) {
+      range.setStart(nodes[loc.index], loc.offset);
+      range.collapse(true);
+    } else { range.selectNodeContents(div); range.collapse(false); }
+    rect = L.pickCaretRect(range.getClientRects(), null, {
+      atEnd: rc.caret.offset >= div.textContent.length,
+    });
     if (!rect) {
       // Empty paragraph / no rects: caret sits at the writing start
       // (right edge in RTL) of the block's first line.
@@ -1117,20 +1119,18 @@ function renderRemoteCaret() {
     }
   }
 
-  const left = rect.left - hostRect.left;
-  const top = rect.top - hostRect.top;
-  el.style.left = left + 'px';
-  el.style.top = top + 'px';
-  el.style.height = Math.max(rect.height, 18) + 'px';
   el.hidden = false;
   // Flag placement needs its real width: measure after unhiding, then
   // flip/clamp inside the container (never clipped at the edge).
-  const place = L.caretFlagPlacement(left, hostRect.width, flag.offsetWidth);
-  flag.style.left = place.flagLeft + 'px';
-  flag.classList.toggle('flip', place.flip);
+  const pos = L.caretOverlayPosition(rect, hostRect, flag.offsetWidth);
+  el.style.left = pos.left + 'px';
+  el.style.top = pos.top + 'px';
+  el.style.height = pos.height + 'px';
+  flag.style.left = pos.flagLeft + 'px';
+  flag.classList.toggle('flip', pos.flip);
   // Near the top of the editor the flag would cover the presence pill:
   // drop it below the caret line instead.
-  flag.classList.toggle('below', top < 26);
+  flag.classList.toggle('below', pos.below);
 }
 
 function pollDelay() {
