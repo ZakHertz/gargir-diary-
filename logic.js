@@ -330,6 +330,50 @@
     return e.start + e.inserted.length;
   }
 
+  /**
+   * Multi-hunk diff base->side (LCS over characters). Fast-lane typing
+   * means one side often already contains the other's edit plus its own
+   * at the other end of the paragraph ("אתמול … בבוקר"); a single-hunk
+   * diff would re-apply the shared insertion and duplicate words.
+   * Hunks: {start, end (base range), sideStart, inserted}.
+   * Falls back to one hunk for very long paragraphs (LCS cost cap).
+   */
+  function diffHunks(baseText, sideText) {
+    var n = baseText.length, m = sideText.length;
+    if (!n || !m || n * m > 4000000) {
+      var e = diffEdit(baseText, sideText);
+      return [{ start: e.start, end: e.end, sideStart: e.start,
+                inserted: e.inserted }];
+    }
+    var dp = new Uint32Array((n + 1) * (m + 1));
+    for (var i = n - 1; i >= 0; i--) {
+      for (var j = m - 1; j >= 0; j--) {
+        dp[i * (m + 1) + j] = baseText[i] === sideText[j]
+          ? dp[(i + 1) * (m + 1) + j + 1] + 1
+          : Math.max(dp[(i + 1) * (m + 1) + j], dp[i * (m + 1) + j + 1]);
+      }
+    }
+    var hunks = [], cur = null;
+    i = 0; j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && baseText[i] === sideText[j]) {
+        if (cur) { hunks.push(cur); cur = null; }
+        i++; j++;
+      } else if (j < m && (i === n ||
+          dp[i * (m + 1) + j + 1] >= dp[(i + 1) * (m + 1) + j])) {
+        if (!cur) cur = { start: i, end: i, sideStart: j, inserted: '' };
+        cur.inserted += sideText[j]; j++;
+      } else {
+        if (!cur) cur = { start: i, end: i, sideStart: j, inserted: '' };
+        cur.end = ++i;
+      }
+    }
+    if (cur) hunks.push(cur);
+    return hunks.filter(function (h) {
+      return h.start !== h.end || h.inserted;
+    });
+  }
+
   function editsOverlap(a, b) {
     var aInsert = a.start === a.end, bInsert = b.start === b.end;
     if (aInsert && bInsert) return false; // both kept, ordered deterministically
@@ -338,7 +382,7 @@
     return Math.max(a.start, b.start) < Math.min(a.end, b.end);
   }
 
-  /** Deterministic winner between two block versions (same on both phones). */
+  /** Deterministic winner between two block versions (same on both devices). */
   function compareBlockVersions(a, b) {
     if ((a.updatedAt || 0) !== (b.updatedAt || 0)) {
       return (a.updatedAt || 0) - (b.updatedAt || 0);
@@ -360,26 +404,37 @@
     if (!base || base.type !== 'text' ||
         local.type !== 'text' || remote.type !== 'text') return null;
     var baseText = runsToText(base.runs);
-    var sides = [local, remote].map(function (side) {
-      var edit = diffEdit(baseText, runsToText(side.runs));
-      // The inserted runs, with their original authors, from that side.
-      edit.runs = sliceRuns(side.runs, edit.start,
-                            edit.start + edit.inserted.length);
-      edit.author = side.lastEditor || side.author || '';
-      edit.updatedAt = side.updatedAt || 0;
-      return edit;
-    });
-    var a = sides[0], b = sides[1];
-    if (a.start === b.start && a.end === b.end && a.inserted === b.inserted) {
-      // Identical change on both sides: keep the deterministic winner.
+    var localText = runsToText(local.runs);
+    var remoteText = runsToText(remote.runs);
+    if (localText === remoteText) {
       return JSON.parse(JSON.stringify(
         compareBlockVersions(local, remote) >= 0 ? local : remote));
     }
-    if (editsOverlap(a, b)) return null;
-    // Order edits by position; an insertion at the start of the other's
-    // replaced range goes before it; two insertions at one point order
-    // by author+text so both phones build the identical paragraph.
-    var edits = sides.slice().sort(function (x, y) {
+    // Multi-hunk edits per side; identical hunks (one side already
+    // contains the other's typing, the fast-lane norm) apply once.
+    var all = [];
+    [local, remote].forEach(function (side) {
+      diffHunks(baseText, runsToText(side.runs)).forEach(function (h) {
+        h.runs = sliceRuns(side.runs, h.sideStart,
+                           h.sideStart + h.inserted.length);
+        h.author = side.lastEditor || side.author || '';
+        h.updatedAt = side.updatedAt || 0;
+        var dup = all.some(function (x) {
+          return x.start === h.start && x.end === h.end &&
+                 x.inserted === h.inserted;
+        });
+        if (!dup) all.push(h);
+      });
+    });
+    for (var i = 0; i < all.length; i++) {
+      for (var j = i + 1; j < all.length; j++) {
+        if (editsOverlap(all[i], all[j])) return null;
+      }
+    }
+    // Order by position; insertion at the start of a replaced range
+    // goes before it; two insertions at one point order by author+text
+    // so both devices build the identical paragraph.
+    all.sort(function (x, y) {
       if (x.start !== y.start) return x.start - y.start;
       var xIns = x.start === x.end, yIns = y.start === y.end;
       if (xIns !== yIns) return xIns ? -1 : 1;
@@ -387,7 +442,7 @@
       return kx < ky ? -1 : kx > ky ? 1 : 0;
     });
     var runs = [], pos = 0;
-    edits.forEach(function (edit) {
+    all.forEach(function (edit) {
       runs = runs.concat(sliceRuns(base.runs, pos, edit.start));
       runs = runs.concat(edit.runs);
       pos = Math.max(pos, edit.end);
@@ -498,7 +553,7 @@
   /**
    * Merge two versions of one day's entry (local vs Drive), three-way
    * against `base` (the last snapshot both sides shared). This is the
-   * simultaneous-typing merge; it is deterministic — both phones compute
+   * simultaneous-typing merge; it is deterministic — both devices compute
    * the identical result from the same inputs, so repeated poll/sync
    * rounds converge instead of flip-flopping:
    *  - Different blocks edited: both kept.
@@ -511,7 +566,7 @@
    *  - Delete vs edit: an edit made since base beats a tombstone (the
    *    paragraph survives); deleting an untouched paragraph propagates.
    *  - Blocks added on both sides slot after their nearest base
-   *    neighbour, ordered by (createdAt, id) — same order on both phones.
+   *    neighbour, ordered by (createdAt, id) — same order on both devices.
    *  - Empty writing-area paragraphs are pruned (except the local
    *    trailing one) so the two devices' empty blocks never accumulate.
    */
@@ -590,7 +645,7 @@
     });
 
     // A conflict copy generated here may already exist as a real block
-    // (the other phone merged first and uploaded it): never duplicate.
+    // (the other device merged first and uploaded it): never duplicate.
     Object.keys(conflictCopies).forEach(function (id) {
       if (mergedById[conflictCopies[id].id]) delete conflictCopies[id];
     });
@@ -645,7 +700,7 @@
                })) insertAt++;
         order.splice(insertAt, 0, add.id);
       });
-      // Anything left (e.g. conflict copies from the other phone).
+      // Anything left (e.g. conflict copies from the other device).
       [local, remote].forEach(function (side) {
         (side.blocks || []).forEach(function (b, i) {
           if (!mergedById[b.id] || order.indexOf(b.id) !== -1) return;
@@ -735,6 +790,566 @@
     return out;
   }
 
+  /* ---------------- fast co-editing cadence ----------------
+   * Zak wants the other device to see typing almost immediately, on any
+   * device (phone or computer). Two lanes:
+   *  1. Drive fast lane: adaptive polling/upload (this section).
+   *  2. WebRTC data channel phone<->phone / phone<->computer /
+   *     computer<->computer (signaling section below), Drive remains
+   *     the source of truth either way. */
+
+  var POLL_ACTIVE_MS = 700;    // either side typed in the last 30s
+  var POLL_IDLE_MS = 2000;     // day open, nobody typing
+  var POLL_FALLBACK_MS = 3000; // quota/error backoff floor
+  var UPLOAD_DEBOUNCE_MS = 350;
+  var UPLOAD_CAP_MS = 1200;    // continuous typing: upload at least this often
+  var ACTIVE_WINDOW_MS = 30000;
+
+  /**
+   * How long until the next Drive revision check for the open day.
+   * opts: {now, lastLocalEditAt, lastRemoteEditAt, presenceUntil,
+   *        failures, quotaBackoffUntil, p2pLive}
+   * Quota trouble or repeated failures always win over speed: the
+   * aggressive cadence stops and we fall back to >=3s with backoff.
+   * With a live P2P channel Drive is only the persistence check, so
+   * polling relaxes to idle cadence even while typing.
+   */
+  function pollIntervalMs(opts) {
+    opts = opts || {};
+    var now = opts.now || 0;
+    if (opts.quotaBackoffUntil && opts.quotaBackoffUntil > now) {
+      return Math.max(POLL_FALLBACK_MS, opts.quotaBackoffUntil - now);
+    }
+    if (opts.failures) {
+      return Math.min(POLL_FALLBACK_MS * Math.pow(2, opts.failures - 1), 60000);
+    }
+    if (opts.p2pLive) return POLL_IDLE_MS;
+    var active = (opts.presenceUntil && opts.presenceUntil > now) ||
+      (opts.lastLocalEditAt && now - opts.lastLocalEditAt < ACTIVE_WINDOW_MS) ||
+      (opts.lastRemoteEditAt && now - opts.lastRemoteEditAt < ACTIVE_WINDOW_MS);
+    return active ? POLL_ACTIVE_MS : POLL_IDLE_MS;
+  }
+
+  /**
+   * Delay before uploading local typing to Drive: 350ms after a pause,
+   * but never more than 1.2s from the first unsynced keystroke.
+   * During quota backoff, uploads also slow down (text is safe locally
+   * and on the P2P lane meanwhile).
+   */
+  function uploadDelayMs(opts) {
+    opts = opts || {};
+    var now = opts.now || 0;
+    if (opts.quotaBackoffUntil && opts.quotaBackoffUntil > now) {
+      return Math.min(Math.max(POLL_FALLBACK_MS, opts.quotaBackoffUntil - now), 30000);
+    }
+    if (!opts.dirtySince) return UPLOAD_DEBOUNCE_MS;
+    var cap = opts.dirtySince + UPLOAD_CAP_MS - now;
+    return Math.max(0, Math.min(UPLOAD_DEBOUNCE_MS, cap));
+  }
+
+  /** Drive quota / rate-limit error? (429, or 403 with a quota reason.) */
+  function isQuotaError(err) {
+    if (!err) return false;
+    if (err.status === 429) return true;
+    var s = String((err && err.message) || err) + ' ' + String(err.body || '');
+    return /rateLimitExceeded|userRateLimitExceeded|quotaExceeded|RESOURCE_EXHAUSTED/i.test(s) ||
+      (err.status === 403 && /quota|rate limit/i.test(s));
+  }
+
+  /* ---------------- WebRTC fast lane (signaling via Drive) ----------------
+   * When both devices (any combination of phone/computer, including two
+   * devices of the same author) have the same day open, they open an
+   * RTCDataChannel directly between them: typing appears sub-second.
+   * There is no realtime server and no third-party backend: the SDP
+   * offer/answer and ICE candidates are exchanged through small JSON
+   * files in the private Drive journal folder (presence/ subfolder),
+   * and Drive sync keeps running exactly as before — the channel is
+   * only a fast lane, never the storage. If NAT/firewall blocks the
+   * direct route (no TURN server, by design), everything silently
+   * falls back to the Drive fast lane above.
+   * The state machine here is transport-agnostic: app.js injects the
+   * real RTCPeerConnection + Drive file store; tests inject fakes. */
+
+  var SIGNAL_TTL_MS = 45000;       // presence/offer/answer freshness
+  var SIGNAL_STALE_DELETE_MS = 600000; // opportunistic cleanup after 10min
+  var P2P_MAX_MESSAGE_BYTES = 262144;
+
+  function peerKey(author, deviceId) { return author + ':' + deviceId; }
+
+  function signalFileName(author, deviceId) {
+    return 'signal-' + String(author).replace(/[^a-z0-9_-]/gi, '') + '-' +
+      String(deviceId).replace(/[^a-z0-9_-]/gi, '') + '.json';
+  }
+
+  /**
+   * Deterministic initiator so both sides agree who offers without
+   * negotiation: author order first (zak offers to yifat), then device
+   * id — which also covers two devices of the same author.
+   */
+  function isInitiator(self, peer) {
+    var rank = { zak: 0, yifat: 1 };
+    var ra = rank[self.author] !== undefined ? rank[self.author] : 2;
+    var rb = rank[peer.author] !== undefined ? rank[peer.author] : 2;
+    if (ra !== rb) return ra < rb;
+    return String(self.deviceId) < String(peer.deviceId);
+  }
+
+  function isFreshSignal(sig, now, ttl) {
+    return !!(sig && sig.ts && now - sig.ts < (ttl || SIGNAL_TTL_MS) &&
+      sig.ts - now < 120000); // tolerate modest clock skew
+  }
+
+  /**
+   * Validate + sanitize an incoming data-channel message. Only entry
+   * snapshots for the currently open day are accepted; anything else
+   * (wrong day, malformed, oversized, transient upload placeholders)
+   * is rejected. Returns {type:'entry', date, entry} or
+   * {type:'hello', date, author} or null.
+   */
+  function validateP2PMessage(raw, openDate) {
+    var msg = raw;
+    if (typeof raw === 'string') {
+      if (raw.length > P2P_MAX_MESSAGE_BYTES) return null;
+      try { msg = JSON.parse(raw); } catch (e) { return null; }
+    }
+    if (!msg || typeof msg !== 'object') return null;
+    if (msg.date !== openDate) return null;
+    if (msg.type === 'hello') {
+      return { type: 'hello', date: msg.date,
+               author: typeof msg.author === 'string' ? msg.author : null };
+    }
+    if (msg.type !== 'entry') return null;
+    var e = msg.entry;
+    if (!e || typeof e !== 'object' || e.date !== openDate) return null;
+    if (!Array.isArray(e.blocks) || e.blocks.length > 5000) return null;
+    if (!e.title || typeof e.title !== 'object') return null;
+    var blocks = [];
+    for (var i = 0; i < e.blocks.length; i++) {
+      var b = e.blocks[i];
+      if (!b || typeof b !== 'object' || typeof b.id !== 'string' ||
+          (b.type !== 'text' && b.type !== 'photo')) return null;
+      if (b.uploading) continue; // placeholders never travel
+      var copy = JSON.parse(JSON.stringify(b));
+      delete copy.localPreview; delete copy.progress; delete copy._file;
+      delete copy.uploading;
+      blocks.push(copy);
+    }
+    return {
+      type: 'entry', date: openDate,
+      entry: {
+        date: openDate,
+        title: {
+          text: typeof e.title.text === 'string' ? e.title.text : '',
+          author: typeof e.title.author === 'string' ? e.title.author : null,
+          updatedAt: Number(e.title.updatedAt) || 0,
+        },
+        blocks: blocks,
+        deletedBlocks: Array.isArray(e.deletedBlocks)
+          ? e.deletedBlocks.filter(function (t) {
+              return t && typeof t.id === 'string';
+            }).map(function (t) {
+              return { id: t.id, deletedAt: Number(t.deletedAt) || 0 };
+            })
+          : [],
+        version: Number(e.version) || 1,
+        updatedAt: Number(e.updatedAt) || 0,
+      },
+    };
+  }
+
+  /**
+   * Signaling session for one open day.
+   * opts: {
+   *   author, deviceId, date,
+   *   store: {listSignals()->Promise<[{name,data}]>,
+   *           writeSignal(name,obj)->Promise, deleteSignal(name)->Promise},
+   *   createPeerConnection()->RTCPeerConnection-like,
+   *   onEntry(entry, fromAuthor), onState(state, peerAuthor),
+   *   getEntry()->entry|null (sent when the channel opens),
+   *   now()->ms, random()->string, manualPoll (tests: no timers)
+   * }
+   * States: 'waiting' (no peer), 'connecting', 'live', 'fallback'
+   * (peer present but direct route failed; Drive lane carries on),
+   * 'stopped'.
+   */
+  function createSignalingSession(opts) {
+    var self = { author: opts.author, deviceId: opts.deviceId };
+    var selfKey = peerKey(self.author, self.deviceId);
+    var fileName = signalFileName(self.author, self.deviceId);
+    var nowFn = opts.now || function () { return Date.now(); };
+    var random = opts.random || function () {
+      return Math.random().toString(36).slice(2, 10);
+    };
+    var session = {
+      state: 'stopped', peer: null, pc: null, channel: null,
+      sessionId: null, candidates: [], addedCandidates: {},
+      remoteDescriptionSet: false, started: false,
+      pollTimer: null, heartbeatTimer: null, reconnectTimer: null,
+      failures: 0, lastSignalWritten: '',
+    };
+
+    function setState(state) {
+      if (session.state === state) return;
+      session.state = state;
+      if (opts.onState) {
+        opts.onState(state, session.peer ? session.peer.author : null);
+      }
+    }
+
+    function signalObject(phase, extra) {
+      var obj = {
+        v: 1, author: self.author, deviceId: self.deviceId,
+        date: opts.date, ts: nowFn(), phase: phase,
+        sessionId: session.sessionId,
+        to: session.peer ? peerKey(session.peer.author, session.peer.deviceId) : null,
+        sdp: null, candidates: session.candidates.slice(),
+      };
+      if (extra) Object.keys(extra).forEach(function (k) { obj[k] = extra[k]; });
+      return obj;
+    }
+
+    var writeInFlight = null, writeQueued = null;
+    function writeSignal(phase, extra) {
+      var obj = signalObject(phase, extra);
+      var serialized = JSON.stringify(obj);
+      // Heartbeats must refresh ts even when nothing else changed.
+      if (serialized === session.lastSignalWritten && phase !== 'present') {
+        return Promise.resolve();
+      }
+      if (writeInFlight) { writeQueued = [phase, extra]; return writeInFlight; }
+      session.lastSignalWritten = serialized;
+      writeInFlight = Promise.resolve()
+        .then(function () { return opts.store.writeSignal(fileName, obj); })
+        .catch(function () { /* signaling is best-effort; Drive lane remains */ })
+        .then(function () {
+          writeInFlight = null;
+          if (writeQueued && session.started) {
+            var q = writeQueued; writeQueued = null;
+            return writeSignal(q[0], q[1]);
+          }
+        });
+      return writeInFlight;
+    }
+
+    function closePeer() {
+      if (session.channel) {
+        try { session.channel.close(); } catch (e) {}
+        session.channel = null;
+      }
+      if (session.pc) {
+        try { session.pc.close(); } catch (e) {}
+        session.pc = null;
+      }
+      session.remoteDescriptionSet = false;
+      session.addedCandidates = {};
+      session.candidates = [];
+    }
+
+    function failToFallback() {
+      var hadPeer = !!session.peer;
+      closePeer();
+      session.sessionId = null;
+      setState(hadPeer ? 'fallback' : 'waiting');
+      // Retry the direct route later (network may change); the Drive
+      // fast lane carries typing meanwhile.
+      session.failures++;
+      if (session.started && !opts.manualPoll) {
+        clearTimeout(session.reconnectTimer);
+        var delay = Math.min(3000 * Math.pow(2, session.failures - 1), 30000);
+        session.reconnectTimer = setTimeout(function () {
+          session.peer = null;
+          writeSignal('present');
+          schedulePoll(300);
+        }, delay);
+      }
+    }
+
+    function wireChannel(channel) {
+      session.channel = channel;
+      channel.onopen = function () {
+        session.failures = 0;
+        setState('live');
+        writeSignal('connected');
+        send({ type: 'hello', date: opts.date, author: self.author });
+        var entry = opts.getEntry && opts.getEntry();
+        if (entry) sendEntry(entry);
+      };
+      channel.onmessage = function (ev) {
+        var msg = validateP2PMessage(ev && ev.data, opts.date);
+        if (!msg) return;
+        if (msg.type === 'entry' && opts.onEntry) {
+          opts.onEntry(msg.entry,
+            session.peer ? session.peer.author : msg.author);
+        }
+      };
+      channel.onclose = function () {
+        if (session.started && session.state === 'live') failToFallback();
+      };
+      channel.onerror = function () {
+        if (session.started && session.state !== 'live') failToFallback();
+      };
+    }
+
+    function wirePc(pc) {
+      pc.onicecandidate = function (ev) {
+        if (!ev || !ev.candidate) return;
+        var c = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+        session.candidates.push(c);
+        // Trickle: publish candidates as they arrive (coalesced writes).
+        var phase = session.state === 'live' ? 'connected'
+          : (isInitiator(self, session.peer || self) ? 'offer' : 'answer');
+        var sdp = pc.localDescription
+          ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+          : null;
+        writeSignal(phase, { sdp: sdp });
+      };
+      pc.oniceconnectionstatechange = function () {
+        var s = pc.iceConnectionState;
+        if ((s === 'failed' || s === 'disconnected' || s === 'closed') &&
+            session.started && session.pc === pc) {
+          failToFallback();
+        }
+      };
+      pc.onconnectionstatechange = function () {
+        var s = pc.connectionState;
+        if ((s === 'failed' || s === 'disconnected' || s === 'closed') &&
+            session.started && session.pc === pc) {
+          failToFallback();
+        }
+      };
+    }
+
+    function addRemoteCandidates(candidates) {
+      if (!session.pc || !session.remoteDescriptionSet) return;
+      (candidates || []).forEach(function (c) {
+        var key = JSON.stringify(c);
+        if (session.addedCandidates[key]) return;
+        session.addedCandidates[key] = true;
+        try {
+          var p = session.pc.addIceCandidate(c);
+          if (p && p.catch) p.catch(function () {});
+        } catch (e) {}
+      });
+    }
+
+    function startOffer(peer) {
+      session.peer = peer;
+      session.sessionId = random() + random();
+      session.candidates = [];
+      setState('connecting');
+      var pc = opts.createPeerConnection();
+      session.pc = pc;
+      wirePc(pc);
+      wireChannel(pc.createDataChannel('journal', { ordered: true }));
+      return Promise.resolve(pc.createOffer())
+        .then(function (offer) { return pc.setLocalDescription(offer); })
+        .then(function () {
+          return writeSignal('offer', {
+            sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp },
+          });
+        })
+        .catch(function () { failToFallback(); });
+    }
+
+    function startAnswer(peer, offerSignal) {
+      session.peer = peer;
+      session.sessionId = offerSignal.sessionId;
+      session.candidates = [];
+      setState('connecting');
+      var pc = opts.createPeerConnection();
+      session.pc = pc;
+      wirePc(pc);
+      pc.ondatachannel = function (ev) { wireChannel(ev.channel); };
+      return Promise.resolve()
+        .then(function () { return pc.setRemoteDescription(offerSignal.sdp); })
+        .then(function () {
+          session.remoteDescriptionSet = true;
+          addRemoteCandidates(offerSignal.candidates);
+          return pc.createAnswer();
+        })
+        .then(function (answer) { return pc.setLocalDescription(answer); })
+        .then(function () {
+          return writeSignal('answer', {
+            sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp },
+          });
+        })
+        .catch(function () { failToFallback(); });
+    }
+
+    function pickPeer(signals) {
+      var now = nowFn();
+      var candidates = signals.filter(function (s) {
+        var d = s && s.data;
+        return d && d.date === opts.date && isFreshSignal(d, now) &&
+          peerKey(d.author, d.deviceId) !== selfKey &&
+          typeof d.author === 'string' && typeof d.deviceId === 'string';
+      }).map(function (s) { return s.data; });
+      if (!candidates.length) return null;
+      // Prefer the other author; then deterministic smallest key, so
+      // every device picks the same partner.
+      candidates.sort(function (a, b) {
+        var ao = a.author !== self.author ? 0 : 1;
+        var bo = b.author !== self.author ? 0 : 1;
+        if (ao !== bo) return ao - bo;
+        var ka = peerKey(a.author, a.deviceId), kb = peerKey(b.author, b.deviceId);
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+      });
+      return candidates[0];
+    }
+
+    function pollOnce() {
+      if (!session.started) return Promise.resolve(session.state);
+      return Promise.resolve()
+        .then(function () { return opts.store.listSignals(); })
+        .then(function (signals) {
+          if (!session.started) return session.state;
+          // Opportunistic cleanup of long-stale signaling files.
+          (signals || []).forEach(function (s) {
+            if (s && s.data && s.name !== fileName &&
+                s.data.ts && nowFn() - s.data.ts > SIGNAL_STALE_DELETE_MS &&
+                opts.store.deleteSignal) {
+              Promise.resolve(opts.store.deleteSignal(s.name))
+                .catch(function () {});
+            }
+          });
+          var peer = pickPeer(signals || []);
+          if (!peer) {
+            if (session.state !== 'live') {
+              if (session.pc) closePeer();
+              session.peer = null;
+              session.sessionId = null;
+              setState('waiting');
+            }
+            return session.state;
+          }
+          var peerChanged = !session.peer ||
+            peerKey(peer.author, peer.deviceId) !==
+              peerKey(session.peer.author, session.peer.deviceId);
+          if (session.state === 'live' && !peerChanged) return session.state;
+          if (peerChanged && session.pc) closePeer();
+          session.peer = { author: peer.author, deviceId: peer.deviceId };
+
+          if (isInitiator(self, session.peer)) {
+            if (!session.pc) return startOffer(session.peer).then(function () {
+              return session.state;
+            });
+            // Offerer: look for the answer to our session.
+            if (peer.phase === 'answer' && peer.sessionId === session.sessionId &&
+                peer.to === selfKey && peer.sdp &&
+                !session.remoteDescriptionSet) {
+              return Promise.resolve(session.pc.setRemoteDescription(peer.sdp))
+                .then(function () {
+                  session.remoteDescriptionSet = true;
+                  addRemoteCandidates(peer.candidates);
+                  return session.state;
+                })
+                .catch(function () { failToFallback(); return session.state; });
+            }
+            if (session.remoteDescriptionSet) addRemoteCandidates(peer.candidates);
+            return session.state;
+          }
+          // Answerer: wait for an offer addressed to us.
+          if (peer.phase === 'offer' && peer.to === selfKey && peer.sdp &&
+              peer.sessionId !== session.sessionId) {
+            if (session.pc) closePeer();
+            return startAnswer(session.peer, peer).then(function () {
+              return session.state;
+            });
+          }
+          if (session.pc && peer.sessionId === session.sessionId) {
+            addRemoteCandidates(peer.candidates);
+          } else if (!session.pc) {
+            setState('connecting'); // peer present, offer on its way
+          }
+          return session.state;
+        })
+        .catch(function () {
+          // Signaling read failed (offline/quota): stay quiet, Drive
+          // lane is unaffected; next poll retries.
+          return session.state;
+        });
+    }
+
+    function schedulePoll(delay) {
+      if (opts.manualPoll || !session.started) return;
+      clearTimeout(session.pollTimer);
+      session.pollTimer = setTimeout(function () {
+        pollOnce().then(function () {
+          if (!session.started) return;
+          // Fast while handshaking/discovering; slow heartbeat check
+          // once live (peer departure is also caught by channel close).
+          schedulePoll(session.state === 'live' ? 10000
+            : session.state === 'fallback' ? 5000 : 700);
+        });
+      }, delay);
+    }
+
+    function send(obj) {
+      if (!session.channel || session.channel.readyState !== 'open') return false;
+      try {
+        session.channel.send(JSON.stringify(obj));
+        return true;
+      } catch (e) { return false; }
+    }
+
+    function sendEntry(entry) {
+      if (!entry || entry.date !== opts.date) return false;
+      return send({ type: 'entry', date: opts.date, entry: entry });
+    }
+
+    return {
+      get state() { return session.state; },
+      get peerAuthor() { return session.peer ? session.peer.author : null; },
+      start: function () {
+        if (session.started) return Promise.resolve(session.state);
+        session.started = true;
+        setState('waiting');
+        var p = writeSignal('present').then(function () { return pollOnce(); });
+        schedulePoll(700);
+        if (!opts.manualPoll) {
+          session.heartbeatTimer = setInterval(function () {
+            if (!session.started) return;
+            // Keep presence fresh so a device opening the day later
+            // discovers us; phase/sdp are preserved while connecting.
+            var phase = session.state === 'live' ? 'connected'
+              : session.pc
+                ? (isInitiator(self, session.peer || self) ? 'offer' : 'answer')
+                : 'present';
+            var sdp = session.pc && session.pc.localDescription
+              ? { type: session.pc.localDescription.type,
+                  sdp: session.pc.localDescription.sdp }
+              : null;
+            session.lastSignalWritten = '';
+            writeSignal(phase, { sdp: sdp });
+          }, 15000);
+        }
+        return p;
+      },
+      stop: function () {
+        session.started = false;
+        clearTimeout(session.pollTimer);
+        clearTimeout(session.reconnectTimer);
+        clearInterval(session.heartbeatTimer);
+        closePeer();
+        session.peer = null;
+        session.sessionId = null;
+        setState('stopped');
+        // Clean up our signaling file (best-effort; stale files also
+        // expire by timestamp and are ignored).
+        if (opts.store.deleteSignal) {
+          Promise.resolve(opts.store.deleteSignal(fileName)).catch(function () {});
+        }
+      },
+      pollOnce: pollOnce,
+      sendEntry: sendEntry,
+      isLive: function () {
+        return session.state === 'live' && !!session.channel &&
+          session.channel.readyState === 'open';
+      },
+    };
+  }
+
+
   var api = {
     toISODate: toISODate, todayISO: todayISO, parseISODate: parseISODate,
     addDays: addDays, diffDays: diffDays, weekKey: weekKey,
@@ -744,7 +1359,7 @@
     emptyEntry: emptyEntry, blockHasContent: blockHasContent,
     entryHasContent: entryHasContent, indexSummary: indexSummary,
     mergeEntries: mergeEntries,
-    diffEdit: diffEdit, adjustOffsetForEdit: adjustOffsetForEdit,
+    diffEdit: diffEdit, diffHunks: diffHunks, adjustOffsetForEdit: adjustOffsetForEdit,
     mergeTextBlocks: mergeTextBlocks, mergeTitle: mergeTitle,
     canonicalEntry: canonicalEntry, entriesEqual: entriesEqual,
     remoteActivity: remoteActivity,
@@ -754,6 +1369,13 @@
     isAutoTitle: isAutoTitle, storedTitleText: storedTitleText,
     isEmptyTextBlock: isEmptyTextBlock,
     groupBlocks: groupBlocks, photoGridColumns: photoGridColumns,
+    pollIntervalMs: pollIntervalMs, uploadDelayMs: uploadDelayMs,
+    isQuotaError: isQuotaError,
+    POLL_ACTIVE_MS: POLL_ACTIVE_MS, POLL_IDLE_MS: POLL_IDLE_MS,
+    peerKey: peerKey, signalFileName: signalFileName,
+    isInitiator: isInitiator, isFreshSignal: isFreshSignal,
+    validateP2PMessage: validateP2PMessage,
+    createSignalingSession: createSignalingSession,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

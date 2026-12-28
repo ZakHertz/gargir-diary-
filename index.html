@@ -6,8 +6,11 @@
 <meta name="theme-color" content="#141210">
 <!-- Security: only this origin + Google Identity/Drive may load or be
      contacted. No analytics, no trackers, no external fonts. Journal
-     data goes from this device to Google Drive and nowhere else. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com; connect-src 'self' https://www.googleapis.com https://accounts.google.com; img-src 'self' blob: data:; style-src 'self'; font-src 'self'; frame-src https://accounts.google.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+     data goes from this device to Google Drive and — when both devices
+     have the same day open — directly to the other device over an
+     encrypted WebRTC channel (signaling via the Drive folder; public
+     STUN only helps find the route, no data passes through it). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com; connect-src 'self' https://www.googleapis.com https://accounts.google.com stun:; img-src 'self' blob: data:; style-src 'self'; font-src 'self'; frame-src https://accounts.google.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="robots" content="noindex, nofollow">
 <title>היומן של זאק ויפעת</title>

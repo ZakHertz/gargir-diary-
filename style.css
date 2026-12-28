@@ -522,3 +522,9 @@ body.lb-open { overflow: hidden; }
 }
 .presence[hidden] { display: none; }
 .presence.fading { opacity: 0; }
+
+/* Direct-connection pill: steady while the WebRTC lane is live. */
+.presence.p2p-live {
+  color: var(--text); border-color: rgba(245, 166, 35, 0.55);
+  background: rgba(245, 166, 35, 0.12);
+}

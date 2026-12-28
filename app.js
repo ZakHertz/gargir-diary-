@@ -4,14 +4,20 @@
  *
  * Reliability model (the whole point):
  *   1. Every keystroke is written to localStorage immediately.
- *   2. A background sync merges with Drive and uploads ~800ms after a
- *      typing pause (at least every ~3s while typing continuously),
+ *   2. A background sync merges with Drive and uploads ~350ms after a
+ *      typing pause (at least every ~1.2s while typing continuously),
  *      retrying with backoff until Drive confirms. No Save button.
  *   3. While a day is open and the tab is visible, the day is polled
- *      every ~3s (cheap revision check first) so Zak and Yifat can type
- *      in the same entry at the same time and see each other within
- *      seconds. Merges are three-way and deterministic (logic.js).
- *   4. The header always shows the sync state.
+ *      adaptively (700ms while either side is typing, 2s idle; cheap
+ *      revision check first) so Zak and Yifat see each other in ~1-2s
+ *      via Drive — on phone or computer alike.
+ *   4. When both devices have the same day open, a WebRTC data channel
+ *      connects them directly (signaling through small files in the
+ *      Drive journal folder, no third-party server) and typing appears
+ *      sub-second. Drive remains the source of truth; the channel is
+ *      only a fast lane, with silent fallback to the Drive lane.
+ *      Merges are three-way and deterministic (logic.js).
+ *   5. The header always shows the sync state.
  * If CLIENT_ID below is empty, the app runs in local demo mode
  * (localStorage acts as a fake Drive) so the UI can be tried at once.
  * ===================================================================== */
@@ -89,6 +95,10 @@ class DemoStore {
     return { fileId, name: file.name };
   }
   async photoSrc(block) { return LS.get('demo:photo:' + block.fileId, ''); }
+  // No P2P signaling in demo mode (single device, localStorage only).
+  async listSignals() { return []; }
+  async writeSignal() {}
+  async deleteSignal() {}
 }
 
 function seedDemoIfNeeded() {
@@ -185,7 +195,13 @@ class DriveStore {
       this.accessToken = await this.onAuthExpired();
       return this.api(url, opts, false);
     }
-    if (!res.ok) throw new Error('Drive API ' + res.status + ': ' + (await res.text()).slice(0, 200));
+    if (!res.ok) {
+      const body = (await res.text()).slice(0, 500);
+      const err = new Error('Drive API ' + res.status + ': ' + body.slice(0, 200));
+      err.status = res.status;
+      err.body = body;
+      throw err;
+    }
     return res;
   }
 
@@ -370,6 +386,58 @@ class DriveStore {
       folder, 'entry.json', stripTransient(entry), this.entryFiles[entry.date]);
   }
 
+  /* ---- WebRTC signaling files (presence/ subfolder) ----
+   * One small JSON per device: presence + SDP offer/answer + ICE
+   * candidates. They live inside the private journal folder, contain
+   * no journal text, and expire by timestamp; each device deletes its
+   * own file when it leaves the day. */
+  async signalFolder(create) {
+    if (create) return this.ensureFolder(CONFIG.JOURNAL_FOLDER_ID, 'presence', 'presence');
+    if (this.folderCache.presence) return this.folderCache.presence;
+    const found = await this.findChild(CONFIG.JOURNAL_FOLDER_ID, 'presence');
+    if (!found) return null;
+    this.folderCache.presence = found.id;
+    LS.set('drive:folders', this.folderCache);
+    return found.id;
+  }
+  async listSignals() {
+    const folder = await this.signalFolder(false);
+    if (!folder) return [];
+    const q = encodeURIComponent(`'${folder}' in parents and trashed = false`);
+    const res = await this.api(
+      'https://www.googleapis.com/drive/v3/files?q=' + q +
+      '&fields=files(id,name,modifiedTime)&pageSize=20');
+    const data = await res.json();
+    const out = [];
+    for (const f of (data.files || [])) {
+      if (!f.name.startsWith('signal-')) continue;
+      try { out.push({ name: f.name, data: await this.downloadJson(f.id) }); }
+      catch (e) { /* half-written/foreign file: ignore */ }
+    }
+    return out;
+  }
+  async writeSignal(name, obj) {
+    const folder = await this.signalFolder(true);
+    this.signalFiles = this.signalFiles || {};
+    this.signalFiles[name] = await this.uploadJson(
+      folder, name, obj, this.signalFiles[name]);
+  }
+  async deleteSignal(name) {
+    const folder = await this.signalFolder(false);
+    if (!folder) return;
+    const known = this.signalFiles && this.signalFiles[name];
+    const f = known && known.id ? known : await this.findChild(folder, name);
+    if (!f) return;
+    // Trash rather than permanent delete: works for the folder editor
+    // even when the file is owned by the other account.
+    await this.api(`https://www.googleapis.com/drive/v3/files/${f.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trashed: true }),
+    });
+    if (this.signalFiles) delete this.signalFiles[name];
+  }
+
   /** Resumable upload — originals, chunked, survives flaky reception. */
   async uploadPhoto(date, file, onProgress) {
     const folder = await this.dayFolder(date, true);
@@ -449,6 +517,17 @@ const state = {
   lastIndexPollAt: 0,
   presenceTimer: null,
   pendingRemote: null, // remote entry held back during IME composition
+  // Fast-lane activity tracking (adaptive cadence, logic.js).
+  lastLocalEditAt: 0,
+  lastRemoteEditAt: 0,
+  presenceUntil: 0,
+  quotaBackoffUntil: 0,
+  nextPollAt: 0,
+  // WebRTC direct channel (null in demo / before start).
+  p2p: null,
+  p2pLive: false,
+  p2pPeerAuthor: null,
+  p2pSendTimer: null,
 };
 
 function saveLocalEntry() {
@@ -460,22 +539,37 @@ function saveLocalEntry() {
 function markDirty() {
   if (!state.dirty) state.dirtySince = now();
   state.dirty = true;
+  state.lastLocalEditAt = now();
   feedEntryCache.delete(state.date); // feed thumbs/excerpt must not go stale
   saveLocalEntry();          // keystroke is safe on-device right now
   setSyncStatus('pending');
-  scheduleSyncSoon();        // …and reaches Drive within seconds
+  p2pSendSoon();             // …appears on the other device at once (P2P)
+  scheduleSyncSoon();        // …and reaches Drive within ~a second
+  acceleratePoll();          // …while we watch Drive closely for theirs
   renderStreakChip();
   celebrateStreakIfFirstToday();
 }
 
 /**
- * Co-editing cadence: upload ~800ms after a typing pause, but never let
- * continuous typing starve the sync — at most ~3s from the first unsynced
- * keystroke, so the other phone sees the text a few seconds later.
+ * Co-editing cadence: upload ~350ms after a typing pause, but never let
+ * continuous typing starve the sync — at most ~1.2s from the first
+ * unsynced keystroke, so the other device (phone or computer) sees the
+ * text in ~1-2s via Drive, and sub-second when the P2P lane is live.
+ * Quota errors slow this down again (see noteQuotaError).
  */
 function scheduleSyncSoon() {
-  const cap = state.dirtySince ? state.dirtySince + 3000 - now() : 800;
-  scheduleSync(Math.max(0, Math.min(800, cap)));
+  scheduleSync(L.uploadDelayMs({
+    now: now(), dirtySince: state.dirtySince,
+    quotaBackoffUntil: state.quotaBackoffUntil,
+  }));
+}
+
+/** Drive said "slow down": stop the aggressive cadence for a minute. */
+function notePossibleQuotaError(err) {
+  if (L.isQuotaError(err)) {
+    state.quotaBackoffUntil = now() + 60000;
+    console.warn('Drive quota/rate limit; fast lane paused for 60s');
+  }
 }
 
 /** A little joy: the moment today's entry first exists, the flame pulses. */
@@ -505,7 +599,7 @@ const syncingDays = new Set();
  * Works from localStorage snapshots so it is safe after navigating away.
  * Before uploading it re-reads Drive (skipping the download when the
  * revision is unchanged) and three-way merges, so a simultaneous edit
- * from the other phone is folded in, never overwritten. Uploads happen
+ * from the other device is folded in, never overwritten. Uploads happen
  * only when the merge actually differs from what Drive already has.
  * Returns {changed, prevEntry} for the open day, for caret-aware render.
  */
@@ -569,8 +663,16 @@ async function syncDay(date) {
       if (activity) showPresence(activity);
     }
     // Index: merge remote index (freezes, other days) with ours, apply
-    // day, upload only if that changes what Drive has.
-    const remoteIndex = await state.store.loadIndex();
+    // day, upload only if that changes what Drive has. Download only
+    // when its revision moved (typing syncs are frequent now).
+    const iRev = await state.store.indexRevision();
+    let remoteIndex;
+    if (iRev && iRev === state.indexRevision && state.remoteIndexCache) {
+      remoteIndex = state.remoteIndexCache;
+    } else {
+      remoteIndex = await state.store.loadIndex(iRev);
+      state.remoteIndexCache = remoteIndex;
+    }
     state.indexRevision = state.store.cachedIndexRevision();
     const mergedIndex = L.applyEntryToIndex(
       L.mergeIndex(state.index, remoteIndex), merged);
@@ -578,6 +680,7 @@ async function syncDay(date) {
     if (JSON.stringify(mergedIndex) !== JSON.stringify(remoteIndex)) {
       await state.store.saveIndex(mergedIndex);
       state.indexRevision = state.store.cachedIndexRevision();
+      state.remoteIndexCache = mergedIndex;
     }
     state.indexDirty = false;
     LS.set('index', state.index);
@@ -604,6 +707,7 @@ async function syncNow() {
     if (!$('#view-streak').hidden) renderStreak();
   } catch (err) {
     console.warn('sync failed, will retry', err);
+    notePossibleQuotaError(err);
     setSyncStatus(navigator.onLine ? 'pending' : 'offline');
     scheduleSync(state.retryDelay);
     state.retryDelay = Math.min(state.retryDelay * 2, 60000);
@@ -611,15 +715,17 @@ async function syncNow() {
     state.syncing = false;
     if (state.syncQueued) {
       state.syncQueued = false;
-      if (state.dirty || state.indexDirty) scheduleSync(300);
+      if (state.dirty || state.indexDirty) scheduleSync(150);
     }
   }
 }
 
 /* ---------------- co-editing: polling + presence ---------------- */
 
-const POLL_MS = 3000;        // open-day entry poll cadence
 const INDEX_POLL_MS = 15000; // index (streak/feed) poll cadence
+// Open-day entry poll cadence is adaptive (logic.js pollIntervalMs):
+// 700ms while either side typed in the last 30s, 2s idle, >=3s with
+// backoff on quota/errors, relaxed while the P2P lane is live.
 
 /**
  * Fold a freshly downloaded remote entry into the open day: three-way
@@ -654,17 +760,37 @@ function applyRemoteEntry(remote, revision) {
   saveLocalEntry();
   feedEntryCache.delete(date);
   if (changed) renderEntryPreservingCaret(prevEntry);
-  if (activity) showPresence(activity);
+  if (activity) {
+    state.lastRemoteEditAt = now();
+    showPresence(activity);
+  }
   renderStreakChip();
-  if (needsUpload) scheduleSync(300);
+  if (needsUpload) scheduleSync(150);
+  if (changed) p2pSendSoon(); // relay the merge to the other device
   else if (!state.syncing) setSyncStatus('ok');
   return changed;
 }
 
 const AUTHOR_VERB = { zak: 'כותב', yifat: 'כותבת' };
 
-/** Gentle "יפעת כותבת עכשיו…" line; fades by itself. */
+/** Persistent pill while the direct channel is live. */
+function showP2PLivePill() {
+  const el = $('#presence');
+  if (!el || !state.p2pLive) return;
+  const author = CONFIG.AUTHORS[state.p2pPeerAuthor];
+  el.innerHTML = author ? authorAvatar(state.p2pPeerAuthor, 'small') : '';
+  const span = document.createElement('span');
+  span.textContent = 'מחובר ישירות ⚡';
+  el.appendChild(span);
+  el.hidden = false;
+  el.classList.remove('fading');
+  el.classList.add('p2p-live');
+}
+
+/** Gentle "יפעת כותבת עכשיו…" line; fades by itself (back to the
+ *  direct-connection pill when the P2P lane is live). */
 function showPresence(activity) {
+  state.presenceUntil = now() + 30000;
   const el = $('#presence');
   const author = CONFIG.AUTHORS[activity.author];
   if (!el || !author) return;
@@ -683,24 +809,42 @@ function showPresence(activity) {
   el.appendChild(span);
   el.hidden = false;
   el.classList.remove('fading');
+  el.classList.remove('p2p-live');
   clearTimeout(state.presenceTimer);
   state.presenceTimer = setTimeout(() => {
+    if (state.p2pLive) { showP2PLivePill(); return; }
     el.classList.add('fading');
     state.presenceTimer = setTimeout(() => { el.hidden = true; }, 600);
   }, 6000);
 }
 
 function pollDelay() {
-  return Math.min(POLL_MS * Math.pow(2, state.pollFailures), 60000);
+  return L.pollIntervalMs({
+    now: now(),
+    lastLocalEditAt: state.lastLocalEditAt,
+    lastRemoteEditAt: state.lastRemoteEditAt,
+    presenceUntil: state.presenceUntil,
+    failures: state.pollFailures,
+    quotaBackoffUntil: state.quotaBackoffUntil,
+    p2pLive: state.p2pLive,
+  });
 }
 
 function schedulePoll(delay) {
   clearTimeout(state.pollTimer);
   if (!state.started) return;
-  state.pollTimer = setTimeout(pollTick, delay === undefined ? pollDelay() : delay);
+  const d = delay === undefined ? pollDelay() : delay;
+  state.nextPollAt = now() + d;
+  state.pollTimer = setTimeout(pollTick, d);
 }
 
-function startPolling() { schedulePoll(1000); }
+/** Typing just happened: don't wait out a slow poll timer. */
+function acceleratePoll() {
+  if (!state.started || document.hidden) return;
+  if (state.nextPollAt - now() > L.POLL_ACTIVE_MS) schedulePoll(L.POLL_ACTIVE_MS);
+}
+
+function startPolling() { schedulePoll(500); }
 function stopPolling() { clearTimeout(state.pollTimer); state.pollTimer = null; }
 
 async function pollTick() {
@@ -708,7 +852,7 @@ async function pollTick() {
   if (!state.started || document.hidden) return; // visibilitychange restarts
   if (!navigator.onLine && !DEMO_MODE) { schedulePoll(15000); return; }
   if (state.pollInFlight || state.syncing || syncingDays.has(state.date)) {
-    schedulePoll(1000);
+    schedulePoll(400);
     return;
   }
   state.pollInFlight = true;
@@ -734,6 +878,7 @@ async function pollTick() {
       const rev = await state.store.indexRevision();
       if (rev !== state.indexRevision) {
         const remoteIndex = await state.store.loadIndex(rev);
+        state.remoteIndexCache = remoteIndex;
         state.indexRevision = state.store.cachedIndexRevision();
         if (remoteIndex) {
           const before = JSON.stringify(state.index);
@@ -753,11 +898,131 @@ async function pollTick() {
     state.pollFailures = 0;
   } catch (err) {
     console.warn('poll failed; backing off', err);
+    notePossibleQuotaError(err);
     state.pollFailures = Math.min(state.pollFailures + 1, 5);
   } finally {
     state.pollInFlight = false;
     schedulePoll();
   }
+}
+
+/* ---------------- WebRTC direct channel (fast lane) ----------------
+ * Same behaviour on phone and computer (Chrome/Safari/Firefox), and
+ * for phone<->computer, computer<->computer, or two devices of the
+ * same author: whoever has the same day open connects directly.
+ * Signaling rides small files in the Drive journal folder; journal
+ * text itself travels only device-to-device (DTLS-encrypted) and to
+ * Drive. Public STUN only helps the devices find a route to each
+ * other — no journal data passes through it. No TURN server: if the
+ * network blocks a direct route, the Drive fast lane carries on. */
+
+function deviceId() {
+  let id = LS.get('deviceId', null);
+  if (!id) { id = uid(); LS.set('deviceId', id); }
+  return id;
+}
+
+function p2pSupported() {
+  return !DEMO_MODE && typeof RTCPeerConnection !== 'undefined';
+}
+
+function stopP2P() {
+  clearTimeout(state.p2pSendTimer);
+  if (state.p2p) { state.p2p.stop(); state.p2p = null; }
+  if (state.p2pLive) {
+    state.p2pLive = false;
+    state.p2pPeerAuthor = null;
+    const el = $('#presence');
+    if (el && el.classList.contains('p2p-live')) el.hidden = true;
+  }
+}
+
+/** (Re)start the direct channel for the currently open day/author. */
+function restartP2P() {
+  stopP2P();
+  if (!p2pSupported() || !state.started || document.hidden) return;
+  if (!$('#view-entry') || $('#view-entry').hidden) return;
+  const date = state.date;
+  state.p2p = L.createSignalingSession({
+    author: state.author,
+    deviceId: deviceId(),
+    date,
+    store: state.store,
+    createPeerConnection: () => new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+    }),
+    getEntry: () => (state.date === date ? stripTransient(state.entry) : null),
+    onEntry: (entry, fromAuthor) => {
+      if (state.date === date) applyP2PEntry(entry, fromAuthor);
+    },
+    onState: (p2pState, peerAuthor) => {
+      if (state.date !== date) return;
+      state.p2pLive = p2pState === 'live';
+      state.p2pPeerAuthor = peerAuthor;
+      if (state.p2pLive) {
+        showP2PLivePill();
+        schedulePoll(); // Drive poll can relax while P2P carries typing
+      } else {
+        const el = $('#presence');
+        if (el && el.classList.contains('p2p-live')) el.hidden = true;
+        acceleratePoll(); // back to watching Drive closely
+      }
+    },
+  });
+  state.p2p.start().catch((e) => console.warn('p2p start failed', e));
+}
+
+/** Send the current entry over the direct channel, debounced ~120ms
+ *  so a burst of keystrokes becomes a handful of small messages. */
+function p2pSendSoon() {
+  if (!state.p2p || !state.p2p.isLive()) return;
+  clearTimeout(state.p2pSendTimer);
+  state.p2pSendTimer = setTimeout(() => {
+    if (state.p2p && state.entry) {
+      state.p2p.sendEntry(stripTransient(state.entry));
+    }
+  }, 120);
+}
+
+/**
+ * Entry snapshot arrived directly from the other device. Merge it
+ * exactly like a Drive remote (three-way vs the last Drive-shared
+ * base, caret preserved), but keep `base` pointing at Drive: the
+ * merged result still uploads to Drive for persistence, and the
+ * no-op-upload skip means the two devices don't echo each other.
+ */
+function applyP2PEntry(remote, fromAuthor) {
+  if (!remote || remote.date !== state.date) return;
+  const composing = document.querySelector('.block-text[data-composing]');
+  if (composing) {
+    state.pendingRemote = { remote, revision: undefined, viaP2P: true, fromAuthor };
+    return;
+  }
+  const prevEntry = JSON.parse(JSON.stringify(stripTransient(state.entry)));
+  const activity = L.remoteActivity(state.base, remote, state.author) ||
+    (fromAuthor && fromAuthor !== state.author
+      ? { author: fromAuthor, updatedAt: remote.updatedAt || now() } : null);
+  const merged = L.mergeEntries(state.entry, remote, state.base);
+  const changed = !L.entriesEqual(merged, state.entry);
+  state.entry = merged;
+  const needsUpload = !state.base || !L.entriesEqual(merged, state.base);
+  if (needsUpload) {
+    if (!state.dirty) state.dirtySince = now();
+    state.dirty = true;
+  }
+  if (state.date === L.todayISO() && L.entryHasContent(state.entry)) {
+    state.celebratedDate = state.date;
+  }
+  saveLocalEntry();
+  feedEntryCache.delete(state.date);
+  if (changed) renderEntryPreservingCaret(prevEntry);
+  if (activity && changed) {
+    state.lastRemoteEditAt = now();
+    showPresence(activity);
+  }
+  renderStreakChip();
+  if (needsUpload) scheduleSyncSoon();
+  if (changed) p2pSendSoon(); // relay the merge; peer converges at once
 }
 
 function setSyncStatus(kind) {
@@ -818,7 +1083,8 @@ async function openDay(date) {
   renderEntry();
   setSyncStatus(state.dirty ? 'pending' : 'ok');
   if (state.dirty) scheduleSync(500);
-  schedulePoll(1500); // co-editing poll follows the open day
+  schedulePoll(500); // co-editing poll follows the open day
+  restartP2P();      // direct channel follows the open day too
 
   // Pull the Drive version in the background and merge (same path as
   // polling, so presence/caret handling are identical).
@@ -1417,11 +1683,14 @@ function wireEditor() {
     const div = e.target.closest('.block-text');
     if (div) delete div.dataset.composing;
     if (state.pendingRemote) {
-      const { remote, revision } = state.pendingRemote;
+      const { remote, revision, viaP2P, fromAuthor } = state.pendingRemote;
       state.pendingRemote = null;
       // Local composition text is in state.entry by now (input events);
       // merge the held-back remote version over it.
-      setTimeout(() => applyRemoteEntry(remote, revision), 0);
+      setTimeout(() => {
+        if (viaP2P) applyP2PEntry(remote, fromAuthor);
+        else applyRemoteEntry(remote, revision);
+      }, 0);
     }
   });
 
@@ -1848,7 +2117,12 @@ function showView(name) {
   if (name === 'feed') renderFeed();
   if (name === 'calendar') renderCalendar();
   if (name === 'streak') renderStreak();
-  if (name === 'entry') schedulePoll(300); // catch up on Yifat's edits
+  if (name === 'entry') {
+    schedulePoll(300); // catch up on the other device's edits
+    restartP2P();
+  } else {
+    stopP2P(); // direct channel only while the day is on screen
+  }
   window.scrollTo(0, 0);
 }
 
@@ -1888,6 +2162,7 @@ function wireChrome() {
       state.author = state.author === 'zak' ? 'yifat' : 'zak';
       LS.set('author', state.author);
       renderAuthorChip();
+      restartP2P();
       toast('עכשיו כותב: ' + CONFIG.AUTHORS[state.author].name);
     } else if (confirm('להתנתק מהיומן במכשיר הזה? הטקסט שכבר סונכרן נשאר ב־Drive.')) {
       signOut();
@@ -1903,15 +2178,21 @@ function wireChrome() {
   window.addEventListener('online', () => {
     if (state.dirty) scheduleSync(0);
     schedulePoll(300);
+    restartP2P(); // network is back: try the direct route again
   });
-  window.addEventListener('offline', () => setSyncStatus('offline'));
+  window.addEventListener('offline', () => {
+    setSyncStatus('offline');
+    stopP2P();
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       saveLocalEntry();
       stopPolling(); // no battery/quota burn in the background
+      stopP2P();     // and no presence file claiming we're here
     } else {
       if (state.dirty) scheduleSync(0);
       schedulePoll(300); // immediate catch-up when reopening the journal
+      restartP2P();
     }
   });
 }
@@ -2070,6 +2351,7 @@ function applyToken(token) {
 /** Sign out on this device: forget the token, revoke it with Google. */
 function signOut() {
   stopPolling();
+  stopP2P();
   const auth = LS.get('auth', null);
   LS.del('auth');
   LS.del('signedIn');
