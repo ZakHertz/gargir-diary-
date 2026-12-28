@@ -243,6 +243,8 @@
       title: { text: '', author: null, updatedAt: 0 },
       blocks: [],
       deletedBlocks: [], // tombstones: [{id, deletedAt}] so deletes sync
+      reactions: {},     // author -> {emoji, at} (emoji null = removed)
+      readBy: {},        // author -> timestamp last read this day
       version: 1,
       updatedAt: 0,
     };
@@ -250,7 +252,7 @@
 
   function blockHasContent(b) {
     if (!b) return false;
-    if (b.type === 'photo') return !!b.fileId;
+    if (b.type === 'photo' || b.type === 'audio') return !!b.fileId;
     return runsToText(b.runs).trim().length > 0;
   }
 
@@ -264,21 +266,31 @@
   function indexSummary(entry) {
     if (!entryHasContent(entry)) return null;
     var authors = new Set();
-    var photoCount = 0;
+    var photoCount = 0, audioCount = 0, cover = null;
     (entry.blocks || []).forEach(function (b) {
       if (!blockHasContent(b)) return;
       if (b.author) authors.add(b.author);
       (b.runs || []).forEach(function (r) { if (r.author) authors.add(r.author); });
-      if (b.type === 'photo') photoCount++;
+      if (b.type === 'photo') { photoCount++; if (!cover) cover = b.fileId; }
+      if (b.type === 'audio') audioCount++;
     });
     if (entry.title && entry.title.author &&
         !isAutoTitle(entry.title.text, entry.date)) {
       authors.add(entry.title.author);
     }
+    var reactions = {};
+    Object.keys(sanitizeReactions(entry.reactions)).forEach(function (a) {
+      var e = reactionEmoji(entry, a);
+      if (e) reactions[a] = e;
+    });
     return {
       title: displayTitle(entry.title && entry.title.text, entry.date),
       authors: Array.from(authors).sort(),
       photoCount: photoCount,
+      audioCount: audioCount,
+      cover: cover, // first photo fileId, for calendar thumbnails
+      reactions: reactions,
+      readBy: Object.keys(sanitizeReadBy(entry.readBy)).sort(),
       updatedAt: entry.updatedAt || 0,
     };
   }
@@ -288,6 +300,7 @@
     return JSON.stringify({
       type: b.type, runs: b.runs || null,
       fileId: b.fileId || null, name: b.name || null,
+      duration: b.duration || null, mimeType: b.mimeType || null,
     });
   }
 
@@ -740,6 +753,8 @@
     return {
       date: date,
       title: mergeTitle(local.title, remote.title, base && base.title),
+      reactions: mergeReactions(local.reactions, remote.reactions),
+      readBy: mergeReadBy(local.readBy, remote.readBy),
       blocks: blocks,
       deletedBlocks: Object.keys(tomb).sort().map(function (id) {
         return { id: id, deletedAt: tomb[id] };
@@ -991,7 +1006,8 @@
     for (var i = 0; i < e.blocks.length; i++) {
       var b = e.blocks[i];
       if (!b || typeof b !== 'object' || typeof b.id !== 'string' ||
-          (b.type !== 'text' && b.type !== 'photo')) return null;
+          (b.type !== 'text' && b.type !== 'photo' &&
+           b.type !== 'audio')) return null;
       if (b.uploading) continue; // placeholders never travel
       var copy = JSON.parse(JSON.stringify(b));
       delete copy.localPreview; delete copy.progress; delete copy._file;
@@ -1008,6 +1024,8 @@
           updatedAt: Number(e.title.updatedAt) || 0,
         },
         blocks: blocks,
+        reactions: sanitizeReactions(e.reactions),
+        readBy: sanitizeReadBy(e.readBy),
         deletedBlocks: Array.isArray(e.deletedBlocks)
           ? e.deletedBlocks.filter(function (t) {
               return t && typeof t.id === 'string';
@@ -1479,6 +1497,409 @@
   }
 
 
+  /* ---------------- reactions + read-by ----------------
+   * One reaction per author per day (❤️/😂/🥹), stored with a timestamp
+   * so changing/removing it merges last-write-wins per author — Zak's
+   * reaction can never overwrite Yifat's. readBy is a per-author
+   * timestamp merged by max. Neither bumps the content timestamp, so
+   * "נקרא על ידי יפעת ✓" can never ping-pong between devices. */
+
+  var REACTION_EMOJIS = ['❤️', '😂', '🥹'];
+
+  function sanitizeReactions(r) {
+    var out = {};
+    if (!r || typeof r !== 'object') return out;
+    Object.keys(r).slice(0, 8).forEach(function (author) {
+      if (!/^[a-z0-9_-]{1,32}$/i.test(author)) return;
+      var v = r[author];
+      if (typeof v === 'string') v = { emoji: v, at: 0 }; // legacy shape
+      if (!v || typeof v !== 'object') return;
+      var emoji = REACTION_EMOJIS.indexOf(v.emoji) !== -1 ? v.emoji : null;
+      out[author] = { emoji: emoji, at: Number(v.at) || 0 };
+    });
+    return out;
+  }
+
+  function sanitizeReadBy(r) {
+    var out = {};
+    if (!r || typeof r !== 'object') return out;
+    Object.keys(r).slice(0, 8).forEach(function (author) {
+      if (!/^[a-z0-9_-]{1,32}$/i.test(author)) return;
+      var at = Number(r[author]) || 0;
+      if (at > 0) out[author] = at;
+    });
+    return out;
+  }
+
+  /** Current reaction emoji for an author, or null. */
+  function reactionEmoji(entry, author) {
+    var r = sanitizeReactions(entry && entry.reactions)[author];
+    return r ? r.emoji : null;
+  }
+
+  function mergeReactions(a, b) {
+    var out = sanitizeReactions(a);
+    var other = sanitizeReactions(b);
+    Object.keys(other).forEach(function (author) {
+      var cur = out[author], cand = other[author];
+      if (!cur || cand.at > cur.at ||
+          (cand.at === cur.at && String(cand.emoji) > String(cur.emoji))) {
+        out[author] = cand;
+      }
+    });
+    return out;
+  }
+
+  function mergeReadBy(a, b) {
+    var out = sanitizeReadBy(a);
+    var other = sanitizeReadBy(b);
+    Object.keys(other).forEach(function (author) {
+      out[author] = Math.max(out[author] || 0, other[author]);
+    });
+    return out;
+  }
+
+  /** Newest content timestamp (title/blocks) — reactions/readBy excluded. */
+  function contentUpdatedAt(entry) {
+    if (!entry) return 0;
+    var best = (entry.title && entry.title.updatedAt) || 0;
+    (entry.blocks || []).forEach(function (b) {
+      if (blockHasContent(b)) best = Math.max(best, b.updatedAt || 0);
+    });
+    return best;
+  }
+
+  /** Should opening this day stamp readBy[author]=now? */
+  function needsReadMark(entry, author) {
+    if (!entry || !author || !entryHasContent(entry)) return false;
+    var readAt = sanitizeReadBy(entry.readBy)[author] || 0;
+    return readAt < contentUpdatedAt(entry);
+  }
+
+  /* ---------------- memories, search, milestones ---------------- */
+
+  /**
+   * "היום לפני…" candidates that actually exist in the index, relative
+   * to `iso`: same date last year, and 100/365/1000 days ago.
+   * entries: index.entries map (date -> summary). Returns
+   * [{date, label, daysAgo}] in display priority order, de-duplicated.
+   */
+  function onThisDay(entries, iso) {
+    entries = entries || {};
+    var out = [], seen = {};
+    function consider(date, label) {
+      if (!date || date >= iso || seen[date] || !entries[date]) return;
+      seen[date] = true;
+      out.push({ date: date, label: label, daysAgo: diffDays(date, iso) });
+    }
+    var p = iso.split('-').map(Number);
+    var lastYear = new Date(p[0] - 1, p[1] - 1, p[2], 12);
+    // Feb 29 -> Feb 28 last year (Date would roll to Mar 1; clamp back).
+    if (lastYear.getMonth() !== p[1] - 1) lastYear.setDate(0);
+    consider(toISODate(lastYear), 'היום לפני שנה');
+    consider(addDays(iso, -1000), 'לפני 1,000 ימים');
+    consider(addDays(iso, -365), 'לפני 365 ימים');
+    consider(addDays(iso, -100), 'לפני 100 ימים');
+    return out;
+  }
+
+  function normalizeSearchText(s) {
+    return String(s || '').toLowerCase()
+      .replace(/[֑-ׇ]/g, '') // niqqud
+      .replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * Feed search over index summaries (+ optional loaded entry texts).
+   * Every query term must match title, date, author (id or Hebrew name)
+   * or text. Returns matching dates, newest first.
+   */
+  function searchEntries(entries, query, texts, authorNames) {
+    entries = entries || {}; texts = texts || {}; authorNames = authorNames || {};
+    var terms = normalizeSearchText(query).split(' ').filter(Boolean);
+    var dates = Object.keys(entries).sort().reverse();
+    if (!terms.length) return dates;
+    return dates.filter(function (date) {
+      var s = entries[date] || {};
+      var hay = normalizeSearchText([
+        s.title || '', date,
+        (s.authors || []).join(' '),
+        (s.authors || []).map(function (a) { return authorNames[a] || ''; }).join(' '),
+        texts[date] || '',
+      ].join(' '));
+      return terms.every(function (t) { return hay.indexOf(t) !== -1; });
+    });
+  }
+
+  var STREAK_MILESTONES = [7, 30, 100, 365, 1000];
+  /** Milestone hit exactly at this streak length, or null. */
+  function streakMilestone(current) {
+    return STREAK_MILESTONES.indexOf(current) !== -1 ? current : null;
+  }
+
+  /** Seconds -> 'm:ss' for voice-note durations. */
+  function formatAudioDuration(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    return Math.floor(sec / 60) + ':' + pad(sec % 60);
+  }
+
+  /* ---------------- remote caret geometry ----------------
+   * The caret overlay lives inside the entry container; its flag must
+   * never clip at the screen edge (the 2026-12-28 screenshot bug: pink
+   * flag cut off at the left edge). Pure math here, DOM in app.js. */
+
+  /**
+   * Where the name flag goes relative to the caret bar.
+   * caretLeft/containerWidth/flagWidth in px (container coordinates).
+   * Default: flag extends left from the bar (RTL typing direction);
+   * near the left edge it flips to extend right; always clamped inside.
+   * Returns {flip, flagLeft} — flagLeft relative to the caret bar.
+   */
+  function caretFlagPlacement(caretLeft, containerWidth, flagWidth) {
+    flagWidth = Math.max(24, flagWidth || 44);
+    var flip = caretLeft - flagWidth < 2;
+    var flagLeft = flip ? 0 : -flagWidth;
+    // Clamp so the flag stays inside the container either way.
+    if (caretLeft + flagLeft < 0) flagLeft = -caretLeft;
+    if (caretLeft + flagLeft + flagWidth > containerWidth) {
+      flagLeft = containerWidth - flagWidth - caretLeft;
+    }
+    return { flip: flip, flagLeft: Math.round(flagLeft) };
+  }
+
+  /**
+   * Pick the caret rect from Range.getClientRects() output. A collapsed
+   * range at a line-wrap boundary can report two rects (end of line N,
+   * start of line N+1); typing continues on the later line, so take the
+   * last non-empty rect. Falls back when the range reports nothing
+   * (empty paragraph).
+   */
+  function pickCaretRect(rects, fallback) {
+    var list = Array.prototype.slice.call(rects || [])
+      .filter(function (r) { return r && r.height > 0; });
+    if (!list.length) return fallback || null;
+    return list[list.length - 1];
+  }
+
+  /* ---------------- Google Photos Picker ----------------
+   * Picker API (photospicker.googleapis.com): create a session, send
+   * the user to pickerUri to choose photos in Google Photos itself,
+   * poll until mediaItemsSet, list the chosen items, download each
+   * baseUrl + '=d'. The app only ever sees photos the user explicitly
+   * picked — that is the whole point of the Picker scope. Pure parsing
+   * here; fetch/session flow in app.js. */
+
+  /** Google duration string ('5s', '1.5s') -> milliseconds, or null. */
+  function parseDurationMs(v) {
+    if (typeof v === 'number' && isFinite(v)) return v;
+    var m = /^([0-9]*\.?[0-9]+)s$/.exec(String(v || '').trim());
+    return m ? Math.round(parseFloat(m[1]) * 1000) : null;
+  }
+
+  /** Validate a Picker session resource; null when unusable. */
+  function parsePickerSession(s) {
+    if (!s || typeof s !== 'object' || typeof s.id !== 'string') return null;
+    var pc = s.pollingConfig || {};
+    return {
+      id: s.id,
+      pickerUri: typeof s.pickerUri === 'string' ? s.pickerUri : null,
+      mediaItemsSet: !!s.mediaItemsSet,
+      pollIntervalMs: Math.max(1000, parseDurationMs(pc.pollInterval) || 3000),
+      timeoutMs: parseDurationMs(pc.timeoutIn) || 10 * 60 * 1000,
+    };
+  }
+
+  /** One mediaItems page -> [{id,type,baseUrl,mimeType,filename}], next token. */
+  function parsePickerMediaItems(page) {
+    var items = [];
+    ((page && page.mediaItems) || []).forEach(function (it) {
+      if (!it || typeof it.id !== 'string') return;
+      var f = it.mediaFile || {};
+      if (typeof f.baseUrl !== 'string' || !f.baseUrl) return;
+      items.push({
+        id: it.id,
+        type: it.type === 'VIDEO' ? 'VIDEO' : 'PHOTO',
+        baseUrl: f.baseUrl,
+        mimeType: typeof f.mimeType === 'string' ? f.mimeType : 'image/jpeg',
+        filename: typeof f.filename === 'string' && f.filename
+          ? f.filename : 'google-photo-' + it.id.slice(0, 8) + '.jpg',
+      });
+    });
+    return {
+      items: items,
+      nextPageToken: page && typeof page.nextPageToken === 'string'
+        ? page.nextPageToken : null,
+    };
+  }
+
+  /** Download URL for a picked item ('=d' photo original, '=dv' video). */
+  function pickerDownloadUrl(item) {
+    if (!item || !item.baseUrl) return null;
+    return item.baseUrl + (item.type === 'VIDEO' ? '=dv' : '=d');
+  }
+
+  /** Is this the "Photos Picker API not enabled in the project" error? */
+  function isPhotosApiNotEnabled(status, body) {
+    var s = String(body || '');
+    return /SERVICE_DISABLED|has not been used in project|is disabled/i.test(s) ||
+      (status === 403 && /photospicker|Photos Picker API/i.test(s) &&
+       /not enabled|disabled/i.test(s));
+  }
+
+
+  /* ---------------- Hebrew calendar + monthly anniversary ----------------
+   * Zak & Yifat celebrate every 9th of the Hebrew month. Anchor given by
+   * Zak: 9 Tevet 5787 (19 Dec 2026) = 41 months together. Each Hebrew
+   * month counts once, including both Adar I and Adar II in leap years
+   * (so a leap year adds 13 to the count over the year). Adjust here. */
+  var ANNIVERSARY = {
+    hebrewDay: 9,
+    anchor: { year: 5787, month: 'טבת', count: 41 },
+  };
+
+  var HEBREW_MONTHS = ['תשרי', 'חשוון', 'כסלו', 'טבת', 'שבט', 'אדר',
+    'ניסן', 'אייר', 'סיוון', 'תמוז', 'אב', 'אלול'];
+  var HEBREW_MONTHS_LEAP = ['תשרי', 'חשוון', 'כסלו', 'טבת', 'שבט',
+    'אדר א׳', 'אדר ב׳', 'ניסן', 'אייר', 'סיוון', 'תמוז', 'אב', 'אלול'];
+
+  /** Hebrew leap year (13 months): 7 of every 19 years. */
+  function isHebrewLeapYear(year) { return ((7 * year + 1) % 19) < 7; }
+
+  function hebrewMonthsInYear(year) {
+    return isHebrewLeapYear(year) ? HEBREW_MONTHS_LEAP : HEBREW_MONTHS;
+  }
+
+  var hebrewFmt = null;
+  /** ISO date -> {day, month, year} in the Hebrew calendar. */
+  function hebrewDate(iso) {
+    if (!hebrewFmt) {
+      hebrewFmt = new Intl.DateTimeFormat('he-IL-u-ca-hebrew',
+        { day: 'numeric', month: 'long', year: 'numeric' });
+    }
+    var parts = hebrewFmt.formatToParts(parseISODate(iso));
+    var out = {};
+    parts.forEach(function (p) {
+      if (p.type === 'day') out.day = Number(p.value);
+      else if (p.type === 'month') out.month = p.value;
+      else if (p.type === 'year') out.year = Number(p.value);
+    });
+    return out;
+  }
+
+  /** Absolute Hebrew month number (months since year 1 Tishrei = 0-ish);
+   *  differences are exact, counting both Adars in leap years. */
+  function hebrewMonthSerial(year, month) {
+    var serial = 0;
+    var y;
+    if (year >= 5787) {
+      for (y = 5787; y < year; y++) serial += hebrewMonthsInYear(y).length;
+    } else {
+      for (y = year; y < 5787; y++) serial -= hebrewMonthsInYear(y).length;
+    }
+    var idx = hebrewMonthsInYear(year).indexOf(month);
+    // Anchor-relative base: serial 0 = Tishrei 5787.
+    return serial + (idx < 0 ? 0 : idx);
+  }
+
+  function anchorSerial() {
+    return hebrewMonthSerial(ANNIVERSARY.anchor.year, ANNIVERSARY.anchor.month);
+  }
+
+  /** Gematria for 1..30 (ט״ו/ט״ז, not יה/יו), with ׳/״ punctuation. */
+  function hebrewDayNumeral(n) {
+    var ones = ['', 'א', 'ב', 'ג', 'ד', 'ה', 'ו', 'ז', 'ח', 'ט'];
+    var s;
+    if (n === 15) s = 'טו';
+    else if (n === 16) s = 'טז';
+    else if (n < 10) s = ones[n];
+    else if (n < 20) s = 'י' + ones[n - 10];
+    else if (n === 20) s = 'כ';
+    else if (n < 30) s = 'כ' + ones[n - 20];
+    else s = 'ל';
+    if (s.length === 1) return s + '׳';
+    return s.slice(0, -1) + '״' + s.slice(-1);
+  }
+
+  /** Gematria year without thousands, e.g. 5787 -> תשפ״ז. */
+  function hebrewYearNumeral(year) {
+    var n = year % 1000;
+    var hundreds = ['', 'ק', 'ר', 'ש', 'ת', 'תק', 'תר', 'תש', 'תת', 'תתק'];
+    var tens = ['', 'י', 'כ', 'ל', 'מ', 'נ', 'ס', 'ע', 'פ', 'צ'];
+    var ones = ['', 'א', 'ב', 'ג', 'ד', 'ה', 'ו', 'ז', 'ח', 'ט'];
+    var rest = n % 100;
+    var s = hundreds[Math.floor(n / 100)];
+    if (rest === 15) s += 'טו';
+    else if (rest === 16) s += 'טז';
+    else s += tens[Math.floor(rest / 10)] + ones[rest % 10];
+    if (s.length === 1) return s + '׳';
+    return s.slice(0, -1) + '״' + s.slice(-1);
+  }
+
+  /** 'י״ח בטבת תשפ״ז' for an ISO date. */
+  function formatHebrewDate(iso) {
+    var h = hebrewDate(iso);
+    return hebrewDayNumeral(h.day) + ' ב' + h.month + ' ' +
+      hebrewYearNumeral(h.year);
+  }
+
+  /** Months-together count celebrated on the 9th of the given Hebrew
+   *  month (serial), from the anchor. */
+  function anniversaryCountForSerial(serial) {
+    return ANNIVERSARY.anchor.count + (serial - anchorSerial());
+  }
+
+  /** If iso is the 9th of a Hebrew month: {count, hebrew} else null. */
+  function anniversaryInfo(iso) {
+    var h = hebrewDate(iso);
+    if (h.day !== ANNIVERSARY.hebrewDay) return null;
+    return {
+      count: anniversaryCountForSerial(hebrewMonthSerial(h.year, h.month)),
+      hebrew: h,
+    };
+  }
+
+  /** Completed months together as of iso (the most recent 9th reached). */
+  function monthsTogether(iso) {
+    var h = hebrewDate(iso);
+    var serial = hebrewMonthSerial(h.year, h.month);
+    if (h.day < ANNIVERSARY.hebrewDay) serial -= 1;
+    return anniversaryCountForSerial(serial);
+  }
+
+  /** Next anniversary on/after iso: {date, count, daysRemaining, hebrew}. */
+  function nextAnniversary(iso) {
+    for (var i = 0; i < 40; i++) {
+      var date = addDays(iso, i);
+      var info = anniversaryInfo(date);
+      if (info) {
+        return { date: date, count: info.count, daysRemaining: i,
+                 hebrew: info.hebrew };
+      }
+    }
+    return null;
+  }
+
+  /** Hebrew month(s) spanned by a Gregorian month, e.g. 'טבת–שבט תשפ״ז'. */
+  function hebrewMonthsLabel(year, month) {
+    var seen = [];
+    var days = new Date(year, month, 0).getDate();
+    for (var d = 1; d <= days; d++) {
+      var h = hebrewDate(year + '-' + pad(month) + '-' + pad(d));
+      var label = h.month + ' ' + hebrewYearNumeral(h.year);
+      if (!seen.length || seen[seen.length - 1].label !== label) {
+        seen.push({ month: h.month, year: h.year, label: label });
+      }
+    }
+    if (seen.length === 1) return seen[0].label;
+    var first = seen[0], last = seen[seen.length - 1];
+    if (first.year === last.year) {
+      return first.month + '–' + last.month + ' ' +
+        hebrewYearNumeral(last.year);
+    }
+    return first.label + ' – ' + last.label;
+  }
+
+
   var api = {
     toISODate: toISODate, todayISO: todayISO, parseISODate: parseISODate,
     addDays: addDays, diffDays: diffDays, weekKey: weekKey,
@@ -1509,6 +1930,30 @@
     isInitiator: isInitiator, isFreshSignal: isFreshSignal,
     validateP2PMessage: validateP2PMessage,
     createSignalingSession: createSignalingSession,
+    REACTION_EMOJIS: REACTION_EMOJIS,
+    sanitizeReactions: sanitizeReactions, sanitizeReadBy: sanitizeReadBy,
+    reactionEmoji: reactionEmoji,
+    mergeReactions: mergeReactions, mergeReadBy: mergeReadBy,
+    contentUpdatedAt: contentUpdatedAt, needsReadMark: needsReadMark,
+    onThisDay: onThisDay, searchEntries: searchEntries,
+    normalizeSearchText: normalizeSearchText,
+    STREAK_MILESTONES: STREAK_MILESTONES, streakMilestone: streakMilestone,
+    formatAudioDuration: formatAudioDuration,
+    caretFlagPlacement: caretFlagPlacement, pickCaretRect: pickCaretRect,
+    parseDurationMs: parseDurationMs, parsePickerSession: parsePickerSession,
+    parsePickerMediaItems: parsePickerMediaItems,
+    pickerDownloadUrl: pickerDownloadUrl,
+    isPhotosApiNotEnabled: isPhotosApiNotEnabled,
+    ANNIVERSARY: ANNIVERSARY,
+    isHebrewLeapYear: isHebrewLeapYear,
+    hebrewMonthsInYear: hebrewMonthsInYear,
+    hebrewDate: hebrewDate, hebrewMonthSerial: hebrewMonthSerial,
+    hebrewDayNumeral: hebrewDayNumeral,
+    hebrewYearNumeral: hebrewYearNumeral,
+    formatHebrewDate: formatHebrewDate,
+    anniversaryInfo: anniversaryInfo, monthsTogether: monthsTogether,
+    nextAnniversary: nextAnniversary,
+    hebrewMonthsLabel: hebrewMonthsLabel,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

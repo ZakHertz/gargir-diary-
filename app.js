@@ -95,6 +95,19 @@ class DemoStore {
     return { fileId, name: file.name };
   }
   async photoSrc(block) { return LS.get('demo:photo:' + block.fileId, ''); }
+  async mediaSrc(block) { return this.photoSrc(block); }
+  async uploadMedia(date, file) {
+    // Demo voice notes live as data URLs (short clips only, localStorage).
+    const dataUrl = await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = reject;
+      r.readAsDataURL(file);
+    });
+    const fileId = 'demo-' + uid();
+    LS.set('demo:photo:' + fileId, dataUrl);
+    return { fileId, name: file.name };
+  }
   // No P2P signaling in demo mode (single device, localStorage only).
   async listSignals() { return []; }
   async writeSignal() {}
@@ -474,8 +487,12 @@ class DriveStore {
     LS.set('drive:signalFiles', this.signalFiles);
   }
 
-  /** Resumable upload — originals, chunked, survives flaky reception. */
+  /** Resumable upload — originals, chunked, survives flaky reception.
+   *  Used for photos and voice notes alike (any file type). */
   async uploadPhoto(date, file, onProgress) {
+    return this.uploadMedia(date, file, onProgress);
+  }
+  async uploadMedia(date, file, onProgress) {
     const folder = await this.dayFolder(date, true);
     const init = await this.api(
       'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
@@ -509,7 +526,7 @@ class DriveStore {
       }
       if (onProgress) onProgress(Math.round((offset / file.size) * 100));
     }
-    if (!result) throw new Error('Photo upload did not complete');
+    if (!result) throw new Error('Upload did not complete');
     return { fileId: result.id, name: file.name };
   }
 
@@ -521,6 +538,7 @@ class DriveStore {
     this.photoUrlCache.set(block.fileId, url);
     return url;
   }
+  async mediaSrc(block) { return this.photoSrc(block); }
 }
 
 /* =====================================================================
@@ -542,6 +560,7 @@ const state = {
   syncTimer: null,
   showColors: LS.get('showColors', true),
   feedShown: 30,
+  feedQuery: '',
   calMonth: L.todayISO().slice(0, 7), // YYYY-MM
   started: false,
   // Co-editing: last revision seen per day + index, polling state.
@@ -628,8 +647,15 @@ function celebrateStreakIfFirstToday() {
   if (!L.entryHasContent(state.entry)) return;
   state.celebratedDate = today;
   const s = streakInfo();
-  toast('🔥 הרצף נשמר להיום — ' + s.current + ' ימים ברצף');
-  if (navigator.vibrate) navigator.vibrate([20, 40, 20]);
+  const milestone = L.streakMilestone(s.current);
+  if (milestone) {
+    toast('🎉 ' + milestone + ' ימים ברצף! איזה הישג');
+    confettiBurst();
+    if (navigator.vibrate) navigator.vibrate([30, 60, 30, 60, 80]);
+  } else {
+    toast('🔥 הרצף נשמר להיום — ' + s.current + ' ימים ברצף');
+    if (navigator.vibrate) navigator.vibrate([20, 40, 20]);
+  }
   const chip = $('#streak-chip');
   chip.classList.remove('celebrate');
   void chip.offsetWidth; // restart the animation
@@ -848,6 +874,7 @@ function applyRemoteEntry(remote, revision) {
     showPresence(activity);
   }
   renderStreakChip();
+  if (changed) maybeMarkRead();
   if (needsUpload) scheduleSync(100);
   if (changed) p2pSendSoon(); // relay the merge to the other device
   else if (!state.syncing) setSyncStatus('ok');
@@ -997,23 +1024,43 @@ function applyRemotePresence(presence, author) {
   }
 }
 
-/** Draw the other author's caret: coloured bar + name flag. */
+/**
+ * Draw the other author's caret inline at their exact typing position:
+ * a coloured bar (line height) + name flag, overlaid inside
+ * #editor-body. Position comes from a Range at block+offset
+ * (getClientRects, last rect at wrap boundaries); the flag flips and
+ * clamps so it never clips at the screen edge — the bug in Zak's
+ * 2026-12-28 screenshot, where the pink flag was cut off at the left.
+ */
+let caretRafPending = false;
+function scheduleRemoteCaretRender() {
+  if (caretRafPending) return;
+  caretRafPending = true;
+  requestAnimationFrame(() => {
+    caretRafPending = false;
+    renderRemoteCaret();
+  });
+}
+
 function renderRemoteCaret() {
   const el = $('#remote-caret');
-  if (!el) return;
+  const host = $('#editor-body');
+  if (!el || !host) return;
   const rc = state.remoteCaret;
   if (!rc || !CONFIG.AUTHORS[rc.author] || $('#view-entry').hidden) {
     el.hidden = true;
     return;
   }
+  if (el.parentElement !== host) host.appendChild(el);
   const flag = el.querySelector('.remote-caret-flag');
   flag.textContent = CONFIG.AUTHORS[rc.author].name;
   el.className = 'remote-caret caret-' + rc.author;
-  let rect = null, host = null;
+
+  const hostRect = host.getBoundingClientRect();
+  let rect = null; // viewport coords of the caret line position
+
   if (rc.caret.title) {
     const titleEl = $('#entry-title');
-    host = titleEl.parentElement;
-    const hostRect = host.getBoundingClientRect();
     const inputRect = titleEl.getBoundingClientRect();
     // Measure text up to the caret; RTL input is right-aligned.
     const cs = getComputedStyle(titleEl);
@@ -1025,44 +1072,59 @@ function renderRemoteCaret() {
       titleEl.value.slice(0, rc.caret.offset)).width;
     const pad = parseFloat(cs.paddingRight) || 0;
     rect = {
-      left: inputRect.right - pad - textW,
-      top: inputRect.top + 6,
-      height: inputRect.height - 12,
+      left: Math.max(inputRect.left + 2,
+        inputRect.right - pad - textW),
+      top: inputRect.top + 8,
+      height: Math.max(18, inputRect.height - 16),
     };
-    el.style.left = (rect.left - hostRect.left) + 'px';
-    el.style.top = (rect.top - hostRect.top) + 'px';
-    el.style.height = rect.height + 'px';
-    if (el.parentElement !== host) host.appendChild(el);
-    el.hidden = false;
-    return;
-  }
-  const wrap = document.querySelector(
-    `.block[data-block-id="${CSS.escape(rc.caret.blockId)}"]`);
-  const div = wrap && wrap.querySelector('.block-text');
-  if (!div) { el.hidden = true; return; }
-  host = wrap;
-  const range = document.createRange();
-  let remaining = rc.caret.offset, placed = false;
-  const walker = document.createTreeWalker(div, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walker.nextNode())) {
-    if (remaining <= node.length) {
-      range.setStart(node, remaining);
-      range.collapse(true);
-      placed = true;
-      break;
+  } else {
+    const wrap = document.querySelector(
+      `.block[data-block-id="${CSS.escape(rc.caret.blockId)}"]`);
+    const div = wrap && wrap.querySelector('.block-text');
+    if (!div) { el.hidden = true; return; }
+    const range = document.createRange();
+    let remaining = rc.caret.offset, placed = false;
+    const walker = document.createTreeWalker(div, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (remaining <= node.length) {
+        range.setStart(node, remaining);
+        range.collapse(true);
+        placed = true;
+        break;
+      }
+      remaining -= node.length;
     }
-    remaining -= node.length;
+    if (!placed) { range.selectNodeContents(div); range.collapse(false); }
+    rect = L.pickCaretRect(range.getClientRects(), null);
+    if (!rect) {
+      // Empty paragraph / no rects: caret sits at the writing start
+      // (right edge in RTL) of the block's first line.
+      const d = div.getBoundingClientRect();
+      const cs = getComputedStyle(div);
+      const lineH = parseFloat(cs.lineHeight) || 28;
+      rect = {
+        left: d.right - (parseFloat(cs.paddingRight) || 0) - 2,
+        top: d.top + (parseFloat(cs.paddingTop) || 0),
+        height: lineH,
+      };
+    }
   }
-  if (!placed) { range.selectNodeContents(div); range.collapse(false); }
-  const rects = range.getClientRects();
-  rect = rects.length ? rects[0] : div.getBoundingClientRect();
-  const hostRect = host.getBoundingClientRect();
-  el.style.left = (rect.left - hostRect.left) + 'px';
-  el.style.top = (rect.top - hostRect.top) + 'px';
+
+  const left = rect.left - hostRect.left;
+  const top = rect.top - hostRect.top;
+  el.style.left = left + 'px';
+  el.style.top = top + 'px';
   el.style.height = Math.max(rect.height, 18) + 'px';
-  if (el.parentElement !== host) host.appendChild(el);
   el.hidden = false;
+  // Flag placement needs its real width: measure after unhiding, then
+  // flip/clamp inside the container (never clipped at the edge).
+  const place = L.caretFlagPlacement(left, hostRect.width, flag.offsetWidth);
+  flag.style.left = place.flagLeft + 'px';
+  flag.classList.toggle('flip', place.flip);
+  // Near the top of the editor the flag would cover the presence pill:
+  // drop it below the caret line instead.
+  flag.classList.toggle('below', top < 26);
 }
 
 function pollDelay() {
@@ -1282,6 +1344,7 @@ function applyP2PEntry(remote, fromAuthor) {
     showPresence(activity);
   }
   renderStreakChip();
+  if (changed) maybeMarkRead();
   if (needsUpload) scheduleSyncSoon();
   if (changed) { p2pSendSoon(); renderRemoteCaret(); } // relay + caret follows text
 }
@@ -1364,6 +1427,23 @@ async function openDay(date) {
     console.warn('could not load remote entry', err);
     if (!DEMO_MODE) setSyncStatus(navigator.onLine ? 'pending' : 'offline');
   }
+  if (state.date === date) maybeMarkRead();
+}
+
+let anniversaryCelebratedFor = null;
+function renderAnniversaryBanner() {
+  const banner = $('#anniversary-banner');
+  const info = L.anniversaryInfo(state.date);
+  if (!info) { banner.hidden = true; return; }
+  banner.hidden = false;
+  banner.textContent = '❤️ היום ' + info.count + ' חודשים יחד ❤️';
+  banner.title = L.formatHebrewDate(state.date);
+  if (state.date === L.todayISO() &&
+      anniversaryCelebratedFor !== state.date) {
+    anniversaryCelebratedFor = state.date;
+    confettiBurst();
+    if (navigator.vibrate) navigator.vibrate([60, 40, 60]);
+  }
 }
 
 function renderEntry() {
@@ -1374,6 +1454,8 @@ function renderEntry() {
     new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(d).toUpperCase();
   $('#date-badge-dom').textContent = d.getDate();
   $('#date-picker').value = state.date;
+  $('#entry-hebrew-date').textContent = L.formatHebrewDate(state.date);
+  renderAnniversaryBanner();
   const titleEl = $('#entry-title');
   // Auto-title: the Hebrew weekday is written into the field as its real
   // value, computed from the date — Zak never types it himself. It is
@@ -1394,7 +1476,9 @@ function renderEntry() {
   document.body.classList.toggle('show-colors', state.showColors);
   $('#toggle-colors').setAttribute('aria-pressed', String(state.showColors));
   renderLegend();
+  renderMemoryCard($('#memory-card'), state.date);
   renderBlocks();
+  renderEntryMeta();
 }
 
 /** Escape text interpolated into HTML strings (defence in depth:
@@ -1418,7 +1502,8 @@ function renderLegend() {
     `<span class="legend-author">${authorAvatar(id)}${escHtml(a.name)}</span>`).join('');
   $('#author-legend').innerHTML = html;
   $('#calendar-legend').innerHTML = html +
-    '<span><span class="dot dot-freeze"></span>יום מוקפא ❄</span>';
+    '<span><span class="dot dot-freeze"></span>יום מוקפא ❄</span>' +
+    '<span>❤️ ט׳ בחודש — חודש יחד</span>';
 }
 
 function blockElement(block) {
@@ -1439,6 +1524,8 @@ function blockElement(block) {
     // Photos normally render inside a grid (see photoGroupElement);
     // blockElement is only reached for a lone/conflict photo.
     wrap.appendChild(photoCell(block, [block]));
+  } else if (block.type === 'audio') {
+    wrap.appendChild(audioElement(block));
   } else {
     const div = document.createElement('div');
     div.className = 'block-text';
@@ -1470,11 +1557,41 @@ function blockElement(block) {
   const del = document.createElement('button');
   del.className = 'block-delete';
   del.textContent = 'מחק';
-  del.title = 'מחיקת הפסקה';
+  del.title = block.type === 'audio' ? 'מחיקת ההקלטה' : 'מחיקת הפסקה';
   del.addEventListener('click', () => deleteBlock(block.id));
   meta.append(span);
   if (block.type !== 'photo') meta.appendChild(del);
   wrap.appendChild(meta);
+  return wrap;
+}
+
+/** Voice-note block: player + author chip + duration. */
+function audioElement(block) {
+  const wrap = document.createElement('div');
+  wrap.className = 'audio-block';
+  const chip = document.createElement('span');
+  chip.className = 'audio-chip';
+  const author = CONFIG.AUTHORS[block.author];
+  chip.innerHTML = author ? authorAvatar(block.author, 'small') : '';
+  const label = document.createElement('span');
+  label.textContent = '🎙 ' + (author ? author.name : '') +
+    (block.duration ? ' · ' + L.formatAudioDuration(block.duration) : '');
+  chip.appendChild(label);
+  wrap.appendChild(chip);
+  if (block.uploading) {
+    const p = document.createElement('span');
+    p.className = 'photo-uploading';
+    p.textContent = 'מעלה הקלטה…';
+    wrap.appendChild(p);
+  } else if (block.fileId) {
+    const audio = document.createElement('audio');
+    audio.controls = true;
+    audio.preload = 'metadata';
+    state.store.mediaSrc(block)
+      .then((src) => { if (src) audio.src = src; })
+      .catch(() => { label.textContent += ' (לא ניתן לטעון כרגע)'; });
+    wrap.appendChild(audio);
+  }
   return wrap;
 }
 
@@ -1528,7 +1645,8 @@ function dailyPrompt(iso) {
 function blockSignature(block) {
   return JSON.stringify({
     t: block.type, r: block.runs || null, f: block.fileId || null,
-    n: block.name || null, a: block.author, e: block.lastEditor,
+    n: block.name || null, d: block.duration || null,
+    a: block.author, e: block.lastEditor,
     c: block.conflictOf || null, u: !!block.uploading,
   });
 }
@@ -1884,7 +2002,8 @@ function removeBlockLocal(id) {
 function deleteBlock(id) {
   const block = findBlock(id);
   if (!block) return;
-  const what = block.type === 'photo' ? 'התמונה' : 'הפסקה';
+  const what = block.type === 'photo' ? 'התמונה'
+    : block.type === 'audio' ? 'ההקלטה' : 'הפסקה';
   if (!confirm(`למחוק את ${what}?`)) return;
   removeBlockLocal(id);
   markDirty();
@@ -2085,6 +2204,8 @@ function wireEditor() {
   });
 
   $('#add-photo').addEventListener('click', () => $('#photo-input').click());
+  $('#google-photos').addEventListener('click', pickFromGooglePhotos);
+  $('#voice-note').addEventListener('click', toggleVoiceNote);
   $('#photo-input').addEventListener('change', (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
@@ -2166,6 +2287,368 @@ async function addPhotos(files) {
   if (added < files.length) toast('חלק מהתמונות לא עלו — נסו שוב כשיש קליטה');
 }
 
+
+/* =====================================================================
+ * Delight: memories, reactions, read-by, milestones, voice, Photos
+ * ===================================================================== */
+
+/** "היום לפני…" card: a gentle link to this date in another year. */
+function renderMemoryCard(el, iso) {
+  if (!el) return;
+  const idx = effectiveIndex();
+  const hits = L.onThisDay(idx.entries, iso)
+    .filter((h) => h.date !== state.date || el.id === 'feed-memory');
+  const hit = hits[0];
+  if (!hit) { el.hidden = true; el.textContent = ''; return; }
+  const summary = idx.entries[hit.date] || {};
+  el.textContent = '';
+  const label = document.createElement('span');
+  label.className = 'memory-label';
+  label.textContent = '🕰 ' + hit.label;
+  const title = document.createElement('span');
+  title.className = 'memory-title';
+  title.textContent = L.displayTitle(summary.title, hit.date) +
+    ' · ' + dateFmt.format(L.parseISODate(hit.date));
+  el.append(label, title);
+  el.hidden = false;
+  el.onclick = () => { openDay(hit.date); showView('entry'); };
+}
+
+/** Meta changes (reaction/read) sync without pretending to be typing. */
+function markMetaDirty() {
+  saveLocalEntry();
+  feedEntryCache.delete(state.date);
+  state.index = L.applyEntryToIndex(state.index, state.entry);
+  state.indexDirty = true;
+  LS.set('index', state.index);
+  if (!state.dirty) { state.dirty = true; state.dirtySince = now(); }
+  setSyncStatus('pending');
+  p2pSendSoon();
+  scheduleSyncSoon();
+  scheduleIndexSync(5000);
+}
+
+let readMarkTimer = null;
+/** Opening/seeing a day stamps readBy — debounced, never a ping-pong
+ *  (readBy does not bump the content timestamp; see logic.js). */
+function maybeMarkRead() {
+  clearTimeout(readMarkTimer);
+  readMarkTimer = setTimeout(() => {
+    if (!state.entry || $('#view-entry').hidden) return;
+    if (!L.needsReadMark(state.entry, state.author)) return;
+    state.entry.readBy = L.sanitizeReadBy(state.entry.readBy);
+    state.entry.readBy[state.author] = now();
+    markMetaDirty();
+    renderEntryMeta();
+  }, 1200);
+}
+
+/** Reaction bar + read-by line under the entry. */
+function renderEntryMeta() {
+  const el = $('#entry-meta');
+  if (!el || !state.entry) return;
+  const has = L.entryHasContent(state.entry);
+  el.hidden = !has;
+  if (!has) return;
+  el.textContent = '';
+  const mine = L.reactionEmoji(state.entry, state.author);
+  L.REACTION_EMOJIS.forEach((emoji) => {
+    const btn = document.createElement('button');
+    btn.className = 'reaction-btn' + (mine === emoji ? ' mine' : '');
+    btn.textContent = emoji;
+    btn.setAttribute('aria-pressed', String(mine === emoji));
+    btn.setAttribute('aria-label', 'תגובה ' + emoji);
+    btn.addEventListener('click', () => {
+      state.entry.reactions = L.sanitizeReactions(state.entry.reactions);
+      state.entry.reactions[state.author] = {
+        emoji: mine === emoji ? null : emoji, at: now(),
+      };
+      state.entry.updatedAt = now();
+      markMetaDirty();
+      renderEntryMeta();
+      if (navigator.vibrate) navigator.vibrate(10);
+    });
+    el.appendChild(btn);
+  });
+  Object.entries(CONFIG.AUTHORS).forEach(([id, a]) => {
+    if (id === state.author) return;
+    const emoji = L.reactionEmoji(state.entry, id);
+    if (emoji) {
+      const span = document.createElement('span');
+      span.className = 'reaction-other';
+      span.innerHTML = authorAvatar(id, 'small');
+      const t = document.createElement('span');
+      t.textContent = emoji + ' ' + a.name;
+      span.appendChild(t);
+      el.appendChild(span);
+    }
+    const readAt = L.sanitizeReadBy(state.entry.readBy)[id] || 0;
+    if (readAt >= L.contentUpdatedAt(state.entry) && readAt > 0) {
+      const span = document.createElement('span');
+      span.className = 'read-by';
+      span.textContent = 'נקרא על ידי ' + a.name + ' ✓';
+      el.appendChild(span);
+    }
+  });
+}
+
+/** Confetti burst for streak milestones (CSS particles, no library). */
+function confettiBurst() {
+  const box = $('#confetti');
+  if (!box) return;
+  box.textContent = '';
+  const colors = ['#f5a623', '#ec4899', '#7bc47f', '#7cc4e8', '#f3ede4'];
+  for (let i = 0; i < 42; i++) {
+    const p = document.createElement('span');
+    p.className = 'confetti-piece';
+    p.style.left = (Math.random() * 100) + 'vw';
+    p.style.background = colors[i % colors.length];
+    p.style.animationDelay = (Math.random() * 0.35) + 's';
+    p.style.animationDuration = (1.6 + Math.random() * 1.4) + 's';
+    p.style.transform = 'rotate(' + Math.round(Math.random() * 360) + 'deg)';
+    box.appendChild(p);
+  }
+  box.hidden = false;
+  setTimeout(() => { box.hidden = true; box.textContent = ''; }, 3600);
+}
+
+/* ---------------- voice notes ---------------- */
+
+function voiceSupported() {
+  return typeof MediaRecorder !== 'undefined' &&
+    !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+}
+
+let recorder = null; // {mr, chunks, startedAt, timer}
+async function toggleVoiceNote() {
+  const btn = $('#voice-note');
+  if (recorder) { recorder.mr.stop(); return; }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    toast('אין גישה למיקרופון — אשרו בהגדרות הדפדפן');
+    return;
+  }
+  const mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', '']
+    .find((m) => !m || MediaRecorder.isTypeSupported(m));
+  const mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  const chunks = [];
+  recorder = { mr, chunks, startedAt: now(), timer: null };
+  mr.addEventListener('dataavailable', (e) => {
+    if (e.data && e.data.size) chunks.push(e.data);
+  });
+  mr.addEventListener('stop', async () => {
+    clearInterval(recorder.timer);
+    const duration = Math.max(1, Math.round((now() - recorder.startedAt) / 1000));
+    stream.getTracks().forEach((t) => t.stop());
+    const type = mr.mimeType || 'audio/mp4';
+    const blob = new Blob(chunks, { type });
+    recorder = null;
+    btn.textContent = '🎙 הקלטה';
+    btn.classList.remove('recording');
+    if (!blob.size) { toast('ההקלטה ריקה'); return; }
+    const ext = type.includes('mp4') ? 'm4a' : type.includes('webm') ? 'webm' : 'audio';
+    const file = new File([blob],
+      'voice-' + state.date + '-' + uid() + '.' + ext, { type });
+    await addAudioNote(file, duration);
+  });
+  mr.start();
+  btn.classList.add('recording');
+  const tick = () => {
+    btn.textContent = '⏹ עצור · ' +
+      L.formatAudioDuration((now() - recorder.startedAt) / 1000);
+  };
+  tick();
+  recorder.timer = setInterval(tick, 500);
+  if (navigator.vibrate) navigator.vibrate(15);
+}
+
+/** Upload a voice note as an audio block (same pipeline as photos). */
+async function addAudioNote(file, duration) {
+  const block = {
+    id: uid(), type: 'audio', author: state.author, lastEditor: state.author,
+    createdAt: now(), updatedAt: now(), fileId: null, name: file.name,
+    duration, mimeType: file.type, uploading: true, progress: 0,
+  };
+  const blocks = state.entry.blocks;
+  const last = blocks[blocks.length - 1];
+  if (last && L.isEmptyTextBlock(last)) blocks.splice(blocks.length - 1, 0, block);
+  else blocks.push(block);
+  state.entry.updatedAt = now();
+  saveLocalEntry();
+  renderEntryPreservingCaret();
+  try {
+    const { fileId, name } = await state.store.uploadMedia(
+      state.date, file, (pct) => { block.progress = pct; });
+    block.fileId = fileId;
+    block.name = name;
+    delete block.uploading;
+    delete block.progress;
+    touchBlock(block);
+    markDirty();
+    toast('ההקלטה נוספה 🎙');
+  } catch (err) {
+    console.warn('voice upload failed', err);
+    state.entry.blocks = state.entry.blocks.filter((b) => b.id !== block.id);
+    toast('ההקלטה לא עלתה — נסו שוב כשיש קליטה');
+  }
+  saveLocalEntry();
+  renderEntryPreservingCaret();
+}
+
+/* ---------------- Google Photos Picker ----------------
+ * Incremental scope: the photospicker scope is requested ONLY when Zak
+ * taps "Google Photos", never at sign-in. The Picker only ever exposes
+ * photos he explicitly selects in Google Photos; chosen originals are
+ * downloaded and copied into the day folder like any other photo, so
+ * the journal stays self-contained in Drive. */
+
+const PHOTOS_SCOPE =
+  'https://www.googleapis.com/auth/photospicker.mediaitems.readonly';
+let photosTokenClient = null;
+let photosToken = null; // {token, expiresAt} memory + LS
+
+function storedPhotosToken() {
+  if (photosToken && photosToken.expiresAt > now()) return photosToken.token;
+  const saved = LS.get('authPhotos', null);
+  if (saved && saved.token && saved.expiresAt > now()) {
+    photosToken = saved;
+    return saved.token;
+  }
+  return null;
+}
+
+function requestPhotosToken() {
+  const existing = storedPhotosToken();
+  if (existing) return Promise.resolve(existing);
+  return (async () => {
+    await initAuth();
+    if (!photosTokenClient) {
+      photosTokenClient = google.accounts.oauth2.initTokenClient({
+        client_id: CONFIG.CLIENT_ID,
+        scope: PHOTOS_SCOPE,
+        callback: () => {},
+      });
+    }
+    const email = (LS.get('auth', {}) || {}).email;
+    const resp = await new Promise((resolve, reject) => {
+      photosTokenClient.callback = (r) => {
+        if (r && r.access_token) resolve(r);
+        else reject(new Error('OAuth failed: ' + JSON.stringify(r)));
+      };
+      photosTokenClient.error_callback = reject;
+      photosTokenClient.requestAccessToken({
+        prompt: '', hint: email || undefined,
+        include_granted_scopes: true,
+      });
+    });
+    photosToken = {
+      token: resp.access_token,
+      expiresAt: now() + ((resp.expires_in || 3600) * 1000) - 60000,
+    };
+    LS.set('authPhotos', photosToken);
+    return photosToken.token;
+  })();
+}
+
+async function photosApi(path, opts, token) {
+  const res = await fetch('https://photospicker.googleapis.com/v1/' + path, {
+    ...opts,
+    headers: {
+      Authorization: 'Bearer ' + token,
+      'Content-Type': 'application/json',
+      ...((opts && opts.headers) || {}),
+    },
+  });
+  if (!res.ok) {
+    const body = (await res.text()).slice(0, 800);
+    const err = new Error('Photos Picker API ' + res.status + ': ' + body);
+    err.status = res.status;
+    err.body = body;
+    throw err;
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+async function pickFromGooglePhotos() {
+  if (DEMO_MODE) { toast('Google Photos זמין רק עם חשבון Google מחובר'); return; }
+  const btn = $('#google-photos');
+  btn.disabled = true;
+  // Open the picker tab synchronously (popup blockers, esp. iOS Safari,
+  // kill window.open after awaits); navigate it once the session exists.
+  const pickerTab = window.open('about:blank', '_blank');
+  try {
+    toast('מתחבר ל־Google Photos…');
+    const token = await requestPhotosToken();
+    let session = L.parsePickerSession(await photosApi('sessions', {
+      method: 'POST',
+      body: JSON.stringify({ pickingConfig: { maxItemCount: '50' } }),
+    }, token));
+    if (!session || !session.pickerUri) throw new Error('no picker session');
+    const pickerUrl = session.pickerUri + '/autoclose';
+    if (pickerTab) pickerTab.location = pickerUrl;
+    else window.open(pickerUrl, '_blank');
+    toast('בחרו תמונות ב־Google Photos, ואז חזרו לכאן');
+
+    const deadline = now() + session.timeoutMs;
+    while (!session.mediaItemsSet) {
+      if (now() > deadline) throw new Error('picker timeout');
+      await new Promise((r) => setTimeout(r, session.pollIntervalMs));
+      session = L.parsePickerSession(
+        await photosApi('sessions/' + session.id, {}, token)) || session;
+    }
+
+    const items = [];
+    let pageToken = null;
+    do {
+      const q = 'mediaItems?sessionId=' + encodeURIComponent(session.id) +
+        '&pageSize=100' +
+        (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+      const page = L.parsePickerMediaItems(await photosApi(q, {}, token));
+      items.push(...page.items);
+      pageToken = page.nextPageToken;
+    } while (pageToken);
+    photosApi('sessions/' + session.id, { method: 'DELETE' }, token)
+      .catch(() => {});
+
+    const photos = items.filter((i) => i.type === 'PHOTO');
+    const videos = items.length - photos.length;
+    if (!photos.length) {
+      toast(videos ? 'נבחרו רק סרטונים — עדיין לא נתמך' : 'לא נבחרו תמונות');
+      return;
+    }
+    toast('מוריד ' + photos.length + ' תמונות מ־Google Photos…');
+    const files = [];
+    for (const item of photos) {
+      const res = await fetch(L.pickerDownloadUrl(item), {
+        headers: { Authorization: 'Bearer ' + token },
+      });
+      if (!res.ok) throw new Error('photo download failed: ' + res.status);
+      const blob = await res.blob();
+      files.push(new File([blob], item.filename,
+        { type: item.mimeType || blob.type || 'image/jpeg' }));
+    }
+    await addPhotos(files); // existing grid/upload pipeline + attribution
+    if (videos) toast('דולגו ' + videos + ' סרטונים (עדיין לא נתמך)');
+  } catch (err) {
+    console.warn('Google Photos picker failed', err);
+    if (pickerTab && !pickerTab.closed) pickerTab.close();
+    if (L.isPhotosApiNotEnabled(err.status, err.body)) {
+      toast('צריך להפעיל את Google Photos Picker API בפרויקט Gargir diary ' +
+        'ב־Google Cloud (פעם אחת) — ההוראות ב־README');
+    } else if (err.status === 401) {
+      LS.del('authPhotos');
+      photosToken = null;
+      toast('ההרשאה ל־Google Photos פגה — נסו שוב');
+    } else {
+      toast('הבחירה מ־Google Photos נכשלה — נסו שוב');
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 /* =====================================================================
  * Feed / calendar / streak views
  * ===================================================================== */
@@ -2180,7 +2663,19 @@ let feedObserver = null;
 
 function renderFeed() {
   const idx = effectiveIndex();
-  const dates = Object.keys(idx.entries).sort().reverse();
+  renderMemoryCard($('#feed-memory'), L.todayISO());
+  const texts = {};
+  Object.keys(idx.entries).forEach((date) => {
+    const e = feedEntryCache.get(date) || LS.get('entry:' + date, null);
+    if (e) {
+      texts[date] = (e.blocks || [])
+        .filter((b) => b.type === 'text')
+        .map((b) => L.runsToText(b.runs)).join(' ');
+    }
+  });
+  const authorNames = {};
+  Object.entries(CONFIG.AUTHORS).forEach(([id, a]) => { authorNames[id] = a.name; });
+  const dates = L.searchEntries(idx.entries, state.feedQuery, texts, authorNames);
   const list = $('#feed-list');
   list.textContent = '';
   $('#feed-empty').hidden = dates.length > 0;
@@ -2196,7 +2691,8 @@ function renderFeed() {
       }, { rootMargin: '400px' })
     : null;
 
-  dates.slice(0, state.feedShown).forEach((date) => {
+  const shownDates = state.feedQuery ? dates : dates.slice(0, state.feedShown);
+  shownDates.forEach((date) => {
     const s = idx.entries[date];
     const d = L.parseISODate(date);
     const card = document.createElement('article');
@@ -2219,13 +2715,25 @@ function renderFeed() {
     card.querySelector('.feed-sub').innerHTML =
       authorDots(s.authors) +
       `<span>${monthFmt.format(d)}</span>` +
-      (s.photoCount ? `<span>🖼 ${s.photoCount}</span>` : '');
+      (s.photoCount ? `<span>🖼 ${s.photoCount}</span>` : '') +
+      (s.audioCount ? `<span>🎙 ${s.audioCount}</span>` : '') +
+      Object.entries(s.reactions || {}).map(([id, emoji]) =>
+        CONFIG.AUTHORS[id] ? `<span>${emoji}</span>` : '').join('') +
+      ((s.readBy || []).length > 1 ? '<span>✓✓</span>' : '') +
+      (L.anniversaryInfo(date)
+        ? `<span class="feed-anniversary">❤️ ${L.anniversaryInfo(date).count} חודשים</span>` : '');
     card.addEventListener('click', () => { openDay(date); showView('entry'); });
     list.appendChild(card);
     if (feedObserver) feedObserver.observe(card);
     else hydrateFeedItem(card);
   });
-  $('#feed-more').hidden = dates.length <= state.feedShown;
+  $('#feed-more').hidden = !!state.feedQuery || dates.length <= state.feedShown;
+  if (state.feedQuery && !dates.length) {
+    $('#feed-empty').hidden = false;
+    $('#feed-empty').textContent = 'לא נמצאו רשומות שמתאימות לחיפוש.';
+  } else if (dates.length) {
+    $('#feed-empty').textContent = 'עוד אין רשומות. הרשומה הראשונה מחכה בלשונית ״היום״.';
+  }
 }
 
 /** Lazily load a feed day's entry to show its photo grid + text excerpt. */
@@ -2269,7 +2777,8 @@ async function hydrateFeedItem(card) {
 
 function renderCalendar() {
   const [y, m] = state.calMonth.split('-').map(Number);
-  $('#calendar-title').textContent = monthFmt.format(new Date(y, m - 1, 1));
+  $('#calendar-title').textContent = monthFmt.format(new Date(y, m - 1, 1)) +
+    ' · ' + L.hebrewMonthsLabel(y, m);
   const idx = effectiveIndex();
   const freezes = new Set(idx.meta.freezes);
   const first = new Date(y, m - 1, 1);
@@ -2285,11 +2794,31 @@ function renderCalendar() {
     const iso = L.toISODate(d);
     const summary = idx.entries[iso];
     const btn = document.createElement('button');
+    const anniv = L.anniversaryInfo(iso);
     btn.className = 'cal-day' +
       (d.getMonth() !== m - 1 ? ' other-month' : '') +
       (iso === L.todayISO() ? ' today' : '') +
-      (summary ? ' has-entry' : '');
-    let inner = `<span>${d.getDate()}</span>`;
+      (summary ? ' has-entry' : '') +
+      (anniv ? ' anniversary' : '');
+    if (anniv) {
+      btn.title = anniv.count + ' חודשים יחד ❤️ · ' + L.formatHebrewDate(iso);
+      btn.setAttribute('aria-label', btn.title);
+    }
+    let inner = `<span class="cal-dom">${d.getDate()}</span>` +
+      `<span class="cal-hebrew">${L.hebrewDayNumeral(L.hebrewDate(iso).day)}</span>` +
+      (anniv ? '<span class="cal-heart">❤️</span>' : '');
+    const cover = summary && (summary.cover || coverFromLocal(iso));
+    if (cover) {
+      btn.classList.add('has-thumb');
+      const img = document.createElement('img');
+      img.className = 'cal-thumb';
+      img.alt = '';
+      img.loading = 'lazy';
+      state.store.photoSrc({ fileId: cover })
+        .then((src) => { if (src && btn.isConnected) img.src = src; })
+        .catch(() => btn.classList.remove('has-thumb'));
+      btn.appendChild(img);
+    }
     if (summary) {
       inner += '<span class="cal-dots">' + (summary.authors || []).map((id) =>
         CONFIG.AUTHORS[id]
@@ -2300,11 +2829,18 @@ function renderCalendar() {
     } else {
       inner += '<span class="cal-dots"></span>';
     }
-    btn.innerHTML = inner;
+    btn.insertAdjacentHTML('beforeend', inner);
     btn.addEventListener('click', () => { openDay(iso); showView('entry'); });
     grid.appendChild(btn);
   }
   renderLegend();
+}
+
+/** Cover photo for old index rows written before cover existed. */
+function coverFromLocal(date) {
+  const e = feedEntryCache.get(date) || LS.get('entry:' + date, null);
+  const photo = e && (e.blocks || []).find((b) => b.type === 'photo' && b.fileId);
+  return photo ? photo.fileId : null;
 }
 
 function renderStreak() {
@@ -2317,6 +2853,21 @@ function renderStreak() {
     ? 'היום כבר כתוב — הרצף בטוח ✓'
     : 'עוד לא נכתב היום. הרצף נשמר עד סוף היום.';
   renderStreakChip();
+  const todayIso = L.todayISO();
+  const next = L.nextAnniversary(todayIso);
+  $('#anniversary-card').innerHTML =
+    '<div class="anniversary-big">❤️ יחד כבר ' +
+    L.monthsTogether(todayIso) + ' חודשים</div>' +
+    (next
+      ? '<div class="hint center">' +
+        (next.daysRemaining === 0
+          ? 'היום חוגגים ' + next.count + ' חודשים! 🎉'
+          : 'החגיגה הבאה: ' + next.count + ' חודשים · ' +
+            L.formatHebrewDate(next.date) + ' · ' +
+            dateFmt.format(L.parseISODate(next.date)) +
+            ' (עוד ' + next.daysRemaining + ' ימים)') +
+        '</div>'
+      : '');
 
   // Current week strip, Sunday..Saturday like the calendar above it.
   const today = L.todayISO();
@@ -2419,6 +2970,10 @@ function wireChrome() {
     state.feedShown += 30;
     renderFeed();
   });
+  $('#feed-search').addEventListener('input', (e) => {
+    state.feedQuery = e.target.value;
+    renderFeed();
+  });
   $('#prev-month').addEventListener('click', () => shiftMonth(-1));
   $('#next-month').addEventListener('click', () => shiftMonth(1));
   $('#author-chip').addEventListener('click', () => {
@@ -2446,7 +3001,13 @@ function wireChrome() {
     const caret = currentLocalCaret();
     if (caret) { state.localCaret = caret; broadcastPresenceSoon(); }
   });
-  window.addEventListener('resize', () => renderRemoteCaret());
+  window.addEventListener('resize', scheduleRemoteCaretRender);
+  window.addEventListener('scroll', scheduleRemoteCaretRender,
+    { passive: true });
+  if (window.visualViewport) {
+    visualViewport.addEventListener('resize', scheduleRemoteCaretRender);
+    visualViewport.addEventListener('scroll', scheduleRemoteCaretRender);
+  }
   window.addEventListener('online', () => {
     if (state.dirty) scheduleSync(0);
     schedulePoll(300);
@@ -2664,6 +3225,8 @@ async function startApp() {
   $('#tabbar').hidden = false;
   $('#demo-badge').hidden = !DEMO_MODE;
   $('#streak-chip').hidden = false;
+  $('#voice-note').hidden = !voiceSupported();
+  $('#google-photos').hidden = DEMO_MODE;
 
   await state.store.init && state.store.init();
   state.index = LS.get('index', null) || L.emptyIndex();

@@ -109,8 +109,8 @@ main { max-width: 680px; margin: 0 auto; padding: 14px 16px 24px; }
 }
 /* Author colours: soft wash only — no underline under the text
  * (Zak: clean document look, identity by colour alone). */
-.show-colors .run-zak   { background: rgba(245, 166, 35, 0.16); color: var(--zak); }
-.show-colors .run-yifat { background: rgba(236, 72, 153, 0.15); color: var(--yifat); }
+.show-colors .run-zak   { background: rgba(245, 166, 35, 0.07); color: var(--zak); }
+.show-colors .run-yifat { background: rgba(236, 72, 153, 0.07); color: var(--yifat); }
 .run { text-decoration: none; border-bottom: none; }
 .run { border-radius: 3px; padding: 0 1px; }
 
@@ -265,7 +265,7 @@ main { max-width: 700px; padding: 16px 16px 28px; }
 
 /* text blocks */
 .block-text { padding: 7px 10px; border-radius: 12px; }
-.block-text:focus { background: var(--surface); box-shadow: 0 0 0 1px var(--border); }
+.block-text:focus { background: transparent; box-shadow: none; }
 .block-meta { padding: 2px 10px 0; }
 .entry-empty {
   text-align: center; color: var(--muted); padding: 34px 18px;
@@ -551,3 +551,146 @@ body.lb-open { overflow: hidden; }
 .caret-zak .remote-caret-flag { background: var(--zak); }
 .caret-yifat .remote-caret-flag { background: var(--yifat); color: #fff; }
 .diagnostics { font-size: 12px; opacity: 0.75; }
+
+
+/* ---------- v8: caret overlay, memories, reactions, voice, search --- */
+/* Caret overlay host: flag flips/clamps inside, never clipped. */
+#editor-body { position: relative; }
+.remote-caret { transition: left 0.1s ease, top 0.1s ease; }
+@keyframes caret-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.remote-caret { animation: caret-blink 1.1s ease-in-out infinite; }
+.remote-caret-flag {
+  top: -19px; inset-inline-start: auto; right: auto;
+  border-radius: 6px 6px 0 6px;
+}
+.remote-caret-flag.flip { border-radius: 6px 6px 6px 0; }
+.remote-caret-flag.below { top: calc(100% + 2px); }
+@media (prefers-reduced-motion: reduce) {
+  .remote-caret { animation: none; }
+}
+
+/* Memory card ("היום לפני…") */
+.memory-card {
+  display: flex; flex-direction: column; gap: 1px; width: 100%;
+  text-align: start; cursor: pointer;
+  background: linear-gradient(135deg, rgba(245,166,35,0.13), rgba(236,72,153,0.10));
+  border: 1px solid rgba(245,166,35,0.35); border-radius: var(--radius);
+  padding: 11px 15px; margin-bottom: 14px;
+}
+.memory-card[hidden] { display: none; }
+.memory-label { font-size: 13px; font-weight: 700; color: var(--accent); }
+.memory-title { font-size: 15.5px; color: var(--text); }
+
+/* Reactions + read-by under the entry */
+.entry-meta {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border);
+}
+.entry-meta[hidden] { display: none; }
+.reaction-btn {
+  font-size: 19px; line-height: 1; padding: 6px 10px; border-radius: 999px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  filter: grayscale(0.6); opacity: 0.75;
+}
+.reaction-btn.mine {
+  filter: none; opacity: 1; border-color: var(--accent);
+  background: rgba(245,166,35,0.16);
+}
+.reaction-other, .read-by {
+  display: inline-flex; align-items: center; gap: 2px;
+  font-size: 13.5px; color: var(--muted);
+}
+.read-by { margin-inline-start: auto; }
+
+/* Feed search */
+#feed-search {
+  width: 100%; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 999px; padding: 10px 18px; margin-bottom: 14px;
+  outline: none; color-scheme: dark;
+}
+#feed-search:focus { border-color: var(--accent); }
+
+/* Voice notes */
+.audio-block {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 10px 14px;
+}
+.audio-chip { display: inline-flex; align-items: center; gap: 2px; font-size: 14px; }
+.audio-block audio { flex: 1; min-width: 180px; height: 36px; }
+#voice-note.recording {
+  color: #fff; background: var(--danger); border-color: var(--danger);
+  border-style: solid;
+}
+.editor-actions { flex-wrap: wrap; }
+#google-photos, #voice-note {
+  flex: none; padding: 8px 18px; font-size: 15px; color: var(--muted);
+  background: transparent; border: 1px dashed var(--border);
+}
+#google-photos:disabled { opacity: 0.45; }
+
+/* Calendar photo thumbnails */
+.cal-day { overflow: hidden; }
+.cal-thumb {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; border-radius: 12px;
+}
+.cal-day.has-thumb .cal-dom {
+  position: relative; z-index: 1; color: #fff; font-weight: 800;
+  text-shadow: 0 1px 4px rgba(0,0,0,0.8);
+}
+.cal-day.has-thumb .cal-dots { position: relative; z-index: 1; }
+.cal-day.has-thumb .dot { box-shadow: 0 0 0 1.5px rgba(0,0,0,0.55); }
+
+/* Milestone confetti */
+#confetti {
+  position: fixed; inset: 0; z-index: 70; pointer-events: none;
+  overflow: hidden;
+}
+#confetti[hidden] { display: none; }
+.confetti-piece {
+  position: absolute; top: -14px; width: 8px; height: 13px;
+  border-radius: 2px; opacity: 0;
+  animation-name: confetti-fall; animation-timing-function: ease-in;
+  animation-fill-mode: forwards;
+}
+@keyframes confetti-fall {
+  0% { opacity: 1; transform: translateY(0) rotate(0deg); }
+  100% { opacity: 0.15; transform: translateY(105vh) rotate(640deg); }
+}
+
+/* Hebrew calendar + monthly anniversary (ט׳ בחודש) */
+.hebrew-date { font-size: 13.5px; color: var(--muted); margin-top: 1px; }
+.anniversary-banner {
+  text-align: center; font-size: 19px; font-weight: 800;
+  color: #fff; border-radius: var(--radius);
+  background: linear-gradient(135deg, #ec4899, #f5a623);
+  padding: 13px 16px; margin-bottom: 14px;
+  box-shadow: 0 6px 22px rgba(236, 72, 153, 0.35);
+}
+.anniversary-banner[hidden] { display: none; }
+.anniversary-card {
+  margin: 14px 0 4px; padding: 14px 16px; border-radius: var(--radius);
+  background: linear-gradient(135deg, rgba(236,72,153,0.14), rgba(245,166,35,0.12));
+  border: 1px solid rgba(236, 72, 153, 0.4);
+}
+.anniversary-big {
+  text-align: center; font-size: 21px; font-weight: 800; margin-bottom: 4px;
+}
+.feed-anniversary { color: #f472b6; font-weight: 700; }
+.cal-day { position: relative; }
+.cal-hebrew {
+  position: absolute; top: 3px; inset-inline-start: 5px;
+  font-size: 10px; color: var(--muted); line-height: 1; z-index: 1;
+}
+.cal-day.has-thumb .cal-hebrew {
+  color: #fff; text-shadow: 0 1px 4px rgba(0,0,0,0.85); font-weight: 700;
+}
+.cal-day.anniversary {
+  outline: 2px solid #ec4899; outline-offset: -2px;
+  background: rgba(236, 72, 153, 0.14);
+}
+.cal-heart {
+  position: absolute; top: 2px; inset-inline-end: 3px;
+  font-size: 11px; line-height: 1; z-index: 1;
+}
