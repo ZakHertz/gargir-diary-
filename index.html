@@ -57,12 +57,13 @@
         <span id="date-badge-dow"></span>
         <span id="date-badge-dom"></span>
       </div>
-      <div class="date-title">
-        <div id="entry-date-label"></div>
-        <div id="entry-hebrew-date" class="hebrew-date"></div>
-        <div id="kids-ages" class="kids-ages"></div>
-        <input type="date" id="date-picker" aria-label="בחירת תאריך">
-      </div>
+      <button id="jump-open" class="date-title" type="button"
+              aria-haspopup="dialog" title="קפיצה לתאריך (Ctrl+K)">
+        <span id="entry-date-label"></span>
+        <span id="entry-hebrew-date" class="hebrew-date"></span>
+        <span id="kids-ages" class="kids-ages"></span>
+        <span class="jump-hint">קפיצה לתאריך ⌄</span>
+      </button>
       <button id="next-day" class="icon-btn" aria-label="יום הבא">‹</button>
       <button id="today-btn" class="chip">היום</button>
     </div>
@@ -72,6 +73,13 @@
       <button id="toggle-colors" class="chip" aria-pressed="true">צבעי כותבים</button>
     </div>
 
+    <div id="empty-past" class="empty-past" hidden></div>
+    <div id="entry-skeleton" class="entry-skeleton" hidden aria-hidden="true">
+      <div class="skel skel-title"></div>
+      <div class="skel skel-photo"></div>
+      <div class="skel skel-line"></div>
+      <div class="skel skel-line short"></div>
+    </div>
     <div id="anniversary-banner" class="anniversary-banner" hidden></div>
     <div id="kids-banner" class="kids-banner" hidden></div>
     <div id="memory-card" class="memory-card" hidden></div>
@@ -145,6 +153,48 @@
   <button data-view="calendar" class="tab"><span class="tab-icon">▦</span>לוח שנה</button>
   <button data-view="streak" class="tab"><span class="tab-icon">🔥</span>רצף</button>
 </nav>
+
+
+<!-- Fast date jump bottom sheet -->
+<div id="jump-overlay" hidden>
+  <div id="jump-sheet" role="dialog" aria-modal="true" aria-label="קפיצה לתאריך">
+    <div class="jump-handle" aria-hidden="true"></div>
+    <div class="jump-head">
+      <h2>קפיצה לתאריך</h2>
+      <button id="jump-close" class="icon-btn" aria-label="סגירה">✕</button>
+    </div>
+    <input id="jump-input" type="text" autocomplete="off" autocapitalize="off"
+           spellcheck="false" enterkeyhint="go"
+           placeholder="3/2/24 · ט׳ בשבט · לפני שנה…"
+           aria-label="הקלדת תאריך">
+    <button id="jump-preview" type="button" hidden></button>
+    <div id="jump-chips" class="jump-chips"></div>
+
+    <div class="jump-scrub-wrap">
+      <div id="jump-scrub-preview" class="jump-scrub-preview" hidden></div>
+      <div id="jump-scrub" class="jump-scrub">
+        <div id="jump-scrub-density" class="jump-scrub-density"></div>
+        <div id="jump-scrub-hearts" class="jump-scrub-hearts"></div>
+        <input id="jump-scrub-range" type="range" min="0" max="1000" value="1000"
+               step="1" aria-label="גרירה על ציר הזמן של היומן">
+      </div>
+      <div id="jump-scrub-years" class="jump-scrub-years"></div>
+    </div>
+
+    <div class="jump-cal-head">
+      <button id="jump-prev-month" class="icon-btn" aria-label="חודש קודם">›</button>
+      <div id="jump-cal-title" class="calendar-title"></div>
+      <button id="jump-next-month" class="icon-btn" aria-label="חודש הבא">‹</button>
+    </div>
+    <div class="calendar-weekdays">
+      <span>א׳</span><span>ב׳</span><span>ג׳</span><span>ד׳</span><span>ה׳</span><span>ו׳</span><span>ש׳</span>
+    </div>
+    <div id="jump-cal-grid" class="calendar-grid jump-cal-grid"></div>
+    <label class="jump-native">או בחירה מהמערכת
+      <input type="date" id="date-picker" aria-label="בחירת תאריך מהמערכת">
+    </label>
+  </div>
+</div>
 
 <div id="toast" hidden></div>
 <div id="confetti" hidden aria-hidden="true"></div>

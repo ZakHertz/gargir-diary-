@@ -2513,7 +2513,7 @@
    * age then. Before birth a kid is simply not shown. */
   var KIDS = [
     { name: 'גרגיר', birth: '2025-04-07', unit: 'years' },
-    { name: 'אמרי', fullName: 'אמרי יהודה', birth: '2026-11-07',
+    { name: 'אמרי', fullName: 'אמרי יהודה', birth: '2026-11-08',
       unit: 'weeks' },
   ];
 
@@ -2539,9 +2539,19 @@
     if (days === 0) {
       label = kid.name + ' נולד היום 🎉';
     } else if (kid.unit === 'weeks') {
-      label = kid.name + ' בן ' + (days < 7
-        ? hebrewCount(days, 'יום', 'יומיים', 'ימים')
-        : hebrewCount(weeks, 'שבוע', 'שבועיים', 'שבועות'));
+      // Weeks AND remaining days (Zak: "אמרי בן 7 שבועות ויום!!" —
+      // born Sunday 8 Nov 2026, so Mon 28 Dec is 7w1d, not 7w flat).
+      var remDays = days % 7;
+      if (days < 7) {
+        label = kid.name + ' בן ' +
+          hebrewCount(days, 'יום', 'יומיים', 'ימים');
+      } else {
+        label = kid.name + ' בן ' +
+          hebrewCount(weeks, 'שבוע', 'שבועיים', 'שבועות');
+        if (remDays === 1) label += ' ויום';
+        else if (remDays === 2) label += ' ויומיים';
+        else if (remDays > 2) label += ' ו־' + remDays + ' ימים';
+      }
     } else if (years === 0) {
       label = kid.name + ' בן ' +
         hebrewCount(totalMonths, 'חודש', 'חודשיים', 'חודשים');
@@ -2743,6 +2753,332 @@
   }
 
 
+  /* ---------------- fast date jump ----------------
+   * Zak: "לקפוץ ל־3/2/24 לראות מה היה שם. שזה יהיה מהיר מאוד."
+   * Pure helpers for the bottom-sheet date jump: smart parsing
+   * (Israeli numeric, Hebrew month names, Hebrew-calendar dates,
+   * relative phrases), timeline scrubber math, nearest-entry lookup,
+   * quick chips and an LRU for visited entries. */
+
+  var GREG_MONTHS_HE = ['ינואר', 'פברואר', 'מרץ', 'אפריל', 'מאי', 'יוני',
+    'יולי', 'אוגוסט', 'ספטמבר', 'אוקטובר', 'נובמבר', 'דצמבר'];
+  // Common spellings/variants -> month index (0-based).
+  var GREG_MONTH_ALIASES = {
+    'ינואר': 0, 'פברואר': 1, 'מרץ': 2, 'מרס': 2, 'אפריל': 3, 'מאי': 4,
+    'יוני': 5, 'יולי': 6, 'אוגוסט': 7, 'ספטמבר': 8, 'אוקטובר': 9,
+    'נובמבר': 10, 'דצמבר': 11,
+  };
+  var HEBREW_MONTH_ALIASES = {
+    'תשרי': 'תשרי', 'חשוון': 'חשוון', 'חשון': 'חשוון', 'מרחשוון': 'חשוון',
+    'כסלו': 'כסלו', 'כסליו': 'כסלו', 'טבת': 'טבת', 'שבט': 'שבט',
+    'אדר': 'אדר', 'אדר א': 'אדר א׳', 'אדר ב': 'אדר ב׳',
+    'אדר ראשון': 'אדר א׳', 'אדר שני': 'אדר ב׳',
+    'ניסן': 'ניסן', 'אייר': 'אייר', 'סיוון': 'סיוון', 'סיון': 'סיוון',
+    'תמוז': 'תמוז', 'אב': 'אב', 'אלול': 'אלול',
+  };
+
+  function validISO(y, m, d) {
+    if (y < 1900 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+    var date = new Date(y, m - 1, d, 12);
+    if (date.getFullYear() !== y || date.getMonth() !== m - 1 ||
+        date.getDate() !== d) return null;
+    return toISODate(date);
+  }
+
+  /** Add months keeping the day, clamped to the target month's length. */
+  function addMonthsClamped(iso, n) {
+    var d = parseISODate(iso);
+    var day = d.getDate();
+    var target = new Date(d.getFullYear(), d.getMonth() + n, 1, 12);
+    var last = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+    target.setDate(Math.min(day, last));
+    return toISODate(target);
+  }
+
+  /** Hebrew numeral (gematria) -> number, e.g. ט׳->9, כ״ד->24, תשפ״ז->787.
+   *  Returns null for non-numeral text. Final letters count as regular. */
+  function parseHebrewNumeral(text) {
+    if (!text) return null;
+    var clean = String(text).replace(/[׳״'"`]/g, '').trim();
+    if (!clean || /[^א-ת]/.test(clean)) return null;
+    var values = { 'א': 1, 'ב': 2, 'ג': 3, 'ד': 4, 'ה': 5, 'ו': 6, 'ז': 7,
+      'ח': 8, 'ט': 9, 'י': 10, 'כ': 20, 'ך': 20, 'ל': 30, 'מ': 40, 'ם': 40,
+      'נ': 50, 'ן': 50, 'ס': 60, 'ע': 70, 'פ': 80, 'ף': 80, 'צ': 90,
+      'ץ': 90, 'ק': 100, 'ר': 200, 'ש': 300, 'ת': 400 };
+    var total = 0;
+    for (var i = 0; i < clean.length; i++) {
+      var v = values[clean[i]];
+      if (v == null) return null;
+      total += v;
+    }
+    return total || null;
+  }
+
+  function hebrewMonthMatches(actual, wanted) {
+    if (actual === wanted) return true;
+    // Unspecified "אדר" in a leap year: either Adar counts (the most
+    // recent one wins in a backwards search, i.e. Adar II first).
+    if (wanted === 'אדר' && (actual === 'אדר א׳' || actual === 'אדר ב׳')) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Hebrew-calendar date -> ISO, by reverse search through Intl.
+   * With a year: scan the Gregorian year the Hebrew year mostly falls in.
+   * Without: most recent occurrence on/before today (jumping into the
+   * past is the point — "ט׳ בשבט" means the last 9 Shevat).
+   */
+  function hebrewToISO(day, monthName, hebrewYear, today) {
+    var i, iso, h;
+    if (hebrewYear) {
+      var start = (hebrewYear - 3761) + '-09-01';
+      for (i = 0; i < 420; i++) {
+        iso = addDays(start, i);
+        h = hebrewDate(iso);
+        if (h.year === hebrewYear && h.day === day &&
+            hebrewMonthMatches(h.month, monthName)) return iso;
+      }
+      return null;
+    }
+    for (i = 0; i < 420; i++) {
+      iso = addDays(today, -i);
+      h = hebrewDate(iso);
+      if (h.day === day && hebrewMonthMatches(h.month, monthName)) return iso;
+    }
+    return null;
+  }
+
+  /**
+   * Parse free text into a journal date. Returns {date, kind} or null.
+   * Accepts: 3/2/24, 3.2.2024, 3-2-24, 2024-02-03, 3/2 (this year),
+   * "3 בפברואר 2024", "ט׳ בשבט", "ט' שבט תשפ״ז", "9 שבט 5787",
+   * "היום/אתמול/מחר", "לפני שנה/חודש/שבוע", "לפני 100 ימים",
+   * "לפני 3 שבועות", "בעוד שבוע"…
+   */
+  function parseJumpDate(input, today) {
+    today = today || todayISO();
+    if (!input) return null;
+    var s = String(input).trim().replace(/\s+/g, ' ');
+    if (!s) return null;
+    var m, iso;
+
+    // Relative words.
+    if (s === 'היום') return { date: today, kind: 'relative' };
+    if (s === 'אתמול') return { date: addDays(today, -1), kind: 'relative' };
+    if (s === 'מחר') return { date: addDays(today, 1), kind: 'relative' };
+    m = s.match(/^(לפני|בעוד)\s+(?:(\d+)\s+)?(יום|יומיים|ימים|שבוע|שבועיים|שבועות|חודש|חודשיים|חודשים|שנה|שנתיים|שנים)$/);
+    if (m) {
+      var sign = m[1] === 'לפני' ? -1 : 1;
+      var n = m[2] ? Number(m[2])
+        : (m[3] === 'יומיים' || m[3] === 'שבועיים' ||
+           m[3] === 'חודשיים' || m[3] === 'שנתיים') ? 2 : 1;
+      if (/^יום|יומיים|ימים$/.test(m[3])) {
+        return { date: addDays(today, sign * n), kind: 'relative' };
+      }
+      if (/^שבוע/.test(m[3])) {
+        return { date: addDays(today, sign * n * 7), kind: 'relative' };
+      }
+      if (/^חודש/.test(m[3])) {
+        return { date: addMonthsClamped(today, sign * n), kind: 'relative' };
+      }
+      return { date: addMonthsClamped(today, sign * n * 12), kind: 'relative' };
+    }
+
+    // ISO yyyy-mm-dd.
+    m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (m) {
+      iso = validISO(+m[1], +m[2], +m[3]);
+      return iso ? { date: iso, kind: 'numeric' } : null;
+    }
+    // Israeli d/m/y, d.m.y, d-m-y (2-digit year -> 20xx), or d/m.
+    m = s.match(/^(\d{1,2})[\/.\-](\d{1,2})(?:[\/.\-](\d{2,4}))?$/);
+    if (m) {
+      var year = m[3] ? (+m[3] < 100 ? 2000 + +m[3] : +m[3])
+        : parseISODate(today).getFullYear();
+      iso = validISO(year, +m[2], +m[1]);
+      return iso ? { date: iso, kind: 'numeric' } : null;
+    }
+    // "3 בפברואר 2024" / "3 פברואר" / "3 בפברואר 24".
+    m = s.match(/^(\d{1,2})\s+ב?([א-ת]+)(?:\s+(\d{2,4}))?$/);
+    if (m && GREG_MONTH_ALIASES[m[2]] != null) {
+      var gy = m[3] ? (+m[3] < 100 ? 2000 + +m[3] : +m[3])
+        : parseISODate(today).getFullYear();
+      iso = validISO(gy, GREG_MONTH_ALIASES[m[2]] + 1, +m[1]);
+      return iso ? { date: iso, kind: 'named' } : null;
+    }
+    // Hebrew-calendar: "ט׳ בשבט", "ט' שבט תשפ״ז", "9 שבט 5787",
+    // "כ״ד באדר א׳ תשפ״ד". Day may be digits or gematria.
+    m = s.match(/^(\d{1,2}|[א-ת][א-ת׳״'"]*)\s+ב?(.+?)(?:\s+(\d{4}|[א-ת][א-ת׳״'"]*))?$/);
+    if (m) {
+      var monthName = HEBREW_MONTH_ALIASES[m[2].replace(/[׳״'"]/g, '')] ||
+        HEBREW_MONTH_ALIASES[m[2]];
+      if (monthName) {
+        var day = /^\d+$/.test(m[1]) ? +m[1] : parseHebrewNumeral(m[1]);
+        var hyear = null;
+        if (m[3]) {
+          hyear = /^\d+$/.test(m[3]) ? +m[3]
+            : 5000 + (parseHebrewNumeral(m[3]) || 0);
+          if (hyear < 5000 || hyear > 6000) hyear = null;
+        }
+        if (day >= 1 && day <= 30) {
+          iso = hebrewToISO(day, monthName, hyear, today);
+          if (iso) return { date: iso, kind: 'hebrew' };
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Nearest entry dates around iso from a sorted (or any) date list. */
+  function nearestEntryDates(dates, iso) {
+    var sorted = (dates || []).slice().sort();
+    var before = null, after = null, exact = false;
+    for (var i = 0; i < sorted.length; i++) {
+      if (sorted[i] === iso) exact = true;
+      else if (sorted[i] < iso) before = sorted[i];
+      else if (!after) after = sorted[i];
+    }
+    return { before: before, after: after, exact: exact,
+             first: sorted[0] || null, last: sorted[sorted.length - 1] || null };
+  }
+
+  function prevAnniversary(iso) {
+    for (var i = 1; i <= 40; i++) {
+      var date = addDays(iso, -i);
+      var info = anniversaryInfo(date);
+      if (info) {
+        return { date: date, count: info.count, daysAgo: i, hebrew: info.hebrew };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Timeline scrubber model over [start, end]: position <-> date,
+   * year/month ticks, anniversary hearts, per-month entry density.
+   * entries: index entries object (date -> summary) or array of dates.
+   */
+  function timelineModel(entries, today) {
+    var dates = Array.isArray(entries) ? entries.slice()
+      : Object.keys(entries || {});
+    dates.sort();
+    var journalStart = '2023-12-02'; // first Waffle entry
+    var start = dates.length && dates[0] < journalStart
+      ? dates[0] : journalStart;
+    var end = today || todayISO();
+    if (dates.length && dates[dates.length - 1] > end) {
+      end = dates[dates.length - 1];
+    }
+    if (end < start) end = start;
+    var totalDays = diffDays(start, end);
+    var density = {}; // 'YYYY-MM' -> count
+    dates.forEach(function (d) {
+      var key = d.slice(0, 7);
+      density[key] = (density[key] || 0) + 1;
+    });
+    var maxDensity = 1;
+    Object.keys(density).forEach(function (k) {
+      if (density[k] > maxDensity) maxDensity = density[k];
+    });
+    var hearts = [];
+    var cursor = nextAnniversary(start);
+    var guard = 0;
+    while (cursor && cursor.date <= end && guard++ < 600) {
+      hearts.push({ date: cursor.date, count: cursor.count });
+      cursor = nextAnniversary(addDays(cursor.date, 1));
+    }
+    return {
+      start: start, end: end, totalDays: totalDays,
+      density: density, maxDensity: maxDensity, hearts: hearts,
+      entryCount: dates.length,
+      firstEntry: dates[0] || null,
+    };
+  }
+
+  function timelineFraction(model, iso) {
+    if (!model.totalDays) return 0;
+    var f = diffDays(model.start, iso) / model.totalDays;
+    return Math.max(0, Math.min(1, f));
+  }
+
+  function timelineDateAt(model, fraction) {
+    var f = Math.max(0, Math.min(1, fraction || 0));
+    return addDays(model.start, Math.round(f * model.totalDays));
+  }
+
+  /** Year ticks for the scrubber: [{date, year, fraction}]. */
+  function timelineYearTicks(model) {
+    var ticks = [];
+    var y0 = parseISODate(model.start).getFullYear();
+    var y1 = parseISODate(model.end).getFullYear();
+    for (var y = y0; y <= y1; y++) {
+      var iso = y + '-01-01';
+      if (iso < model.start) iso = model.start;
+      ticks.push({ date: iso, year: y, fraction: timelineFraction(model, iso) });
+    }
+    return ticks;
+  }
+
+  /** Tiny LRU (visited-entry memory cache). get() refreshes recency. */
+  function createLruCache(limit) {
+    var map = new Map();
+    return {
+      get: function (key) {
+        if (!map.has(key)) return undefined;
+        var v = map.get(key);
+        map.delete(key);
+        map.set(key, v);
+        return v;
+      },
+      set: function (key, value) {
+        if (map.has(key)) map.delete(key);
+        map.set(key, value);
+        while (map.size > limit) {
+          map.delete(map.keys().next().value);
+        }
+      },
+      has: function (key) { return map.has(key); },
+      delete: function (key) { map.delete(key); },
+      keys: function () { return Array.from(map.keys()); },
+      size: function () { return map.size; },
+    };
+  }
+
+  /**
+   * Which locally-cached entry dates to prune from localStorage:
+   * oldest-visited first, never keepDates (open day, dirty days).
+   * meta: {date: lastVisitedTs}. Returns dates to delete.
+   */
+  function planEntryCachePrune(meta, keepDates, limit) {
+    var keep = new Set(keepDates || []);
+    var dates = Object.keys(meta || {});
+    if (dates.length <= limit) return [];
+    var sorted = dates.slice().sort(function (a, b) {
+      return (meta[a] || 0) - (meta[b] || 0);
+    });
+    var out = [];
+    var remaining = dates.length;
+    for (var i = 0; i < sorted.length && remaining > limit; i++) {
+      if (keep.has(sorted[i])) continue;
+      out.push(sorted[i]);
+      remaining--;
+    }
+    return out;
+  }
+
+  /** Day-swipe decision (RTL): swipe left = next day (like turning a
+   *  Hebrew page, same as Ctrl+Shift+←), swipe right = previous.
+   *  Returns +1 / -1 / 0. */
+  function swipeDayDelta(dx, dy, durationMs) {
+    if (Math.abs(dx) < 64) return 0;
+    if (Math.abs(dy) > 56 || Math.abs(dy) > Math.abs(dx) * 0.7) return 0;
+    if (durationMs != null && durationMs > 700) return 0;
+    return dx < 0 ? 1 : -1;
+  }
+
+
   var api = {
     toISODate: toISODate, todayISO: todayISO, parseISODate: parseISODate,
     addDays: addDays, diffDays: diffDays, weekKey: weekKey,
@@ -2807,6 +3143,15 @@
     anniversaryInfo: anniversaryInfo, monthsTogether: monthsTogether,
     nextAnniversary: nextAnniversary,
     hebrewMonthsLabel: hebrewMonthsLabel,
+    parseJumpDate: parseJumpDate, parseHebrewNumeral: parseHebrewNumeral,
+    hebrewToISO: hebrewToISO, addMonthsClamped: addMonthsClamped,
+    nearestEntryDates: nearestEntryDates,
+    prevAnniversary: prevAnniversary,
+    timelineModel: timelineModel, timelineFraction: timelineFraction,
+    timelineDateAt: timelineDateAt, timelineYearTicks: timelineYearTicks,
+    createLruCache: createLruCache,
+    planEntryCachePrune: planEntryCachePrune,
+    swipeDayDelta: swipeDayDelta,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

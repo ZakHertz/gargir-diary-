@@ -596,6 +596,8 @@ const state = {
   presenceActivity: null,  // last remote edit {author, updatedAt}
   presenceBroadcastTimer: null,
   lastPresenceBroadcastAt: 0,
+  entryLoadedFor: null, // date whose remote load finished (empty-past/skeleton)
+  loadingDate: null,    // date currently loading with nothing cached
 };
 
 function saveLocalEntry() {
@@ -1402,7 +1404,13 @@ async function openDay(date) {
     syncDay(state.date).catch((e) => console.warn('background sync failed', e));
   }
   state.date = date;
-  state.entry = LS.get('entry:' + date, null) || L.emptyEntry(date);
+  // Instant jump: render from memory/localStorage cache first; the
+  // Drive copy merges in behind it. Skeleton only when truly uncached.
+  const cachedEntry = entryMemCache.get(date) || LS.get('entry:' + date, null);
+  state.entry = cachedEntry || L.emptyEntry(date);
+  state.entryLoadedFor = cachedEntry ? date : null;
+  state.loadingDate = cachedEntry ? null : date;
+  touchEntryCache(date);
   // Already written today? No celebration for merely reopening it.
   if (date === L.todayISO() && L.entryHasContent(state.entry)) {
     state.celebratedDate = date;
@@ -1422,16 +1430,26 @@ async function openDay(date) {
   try {
     const remote = await state.store.loadEntry(date);
     if (state.date !== date) return;
+    state.entryLoadedFor = date;
+    state.loadingDate = null;
     if (remote) {
+      entryMemCache.set(date, remote);
       applyRemoteEntry(remote, state.store.cachedEntryRevision(date));
+      entryMemCache.set(date, state.entry);
     } else {
       state.entryRevisions[date] = null;
+      entryMemCache.set(date, state.entry);
+      renderEntry(); // empty-past state / skeleton off
     }
   } catch (err) {
     console.warn('could not load remote entry', err);
+    if (state.date === date) { state.loadingDate = null; renderEntry(); }
     if (!DEMO_MODE) setSyncStatus(navigator.onLine ? 'pending' : 'offline');
   }
-  if (state.date === date) maybeMarkRead();
+  if (state.date === date) {
+    maybeMarkRead();
+    prefetchNeighbors(date); // ±1/±7 ready before Zak swipes/jumps
+  }
 }
 
 let anniversaryCelebratedFor = null;
@@ -1478,7 +1496,14 @@ function renderEntry() {
   $('#date-badge-dow').textContent =
     new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(d).toUpperCase();
   $('#date-badge-dom').textContent = d.getDate();
-  $('#date-picker').value = state.date;
+  const picker = $('#date-picker');
+  if (picker) picker.value = state.date;
+  const skeleton = $('#entry-skeleton');
+  if (skeleton) {
+    skeleton.hidden = !(state.loadingDate === state.date &&
+      !L.entryHasContent(state.entry));
+  }
+  renderEmptyPast();
   $('#entry-hebrew-date').textContent = L.formatHebrewDate(state.date);
   $('#kids-ages').textContent = L.kidsAgeLine(state.date);
   renderAnniversaryBanner();
@@ -2249,7 +2274,7 @@ function wireEditor() {
   $('#next-day').addEventListener('click', () => openDay(L.addDays(state.date, 1)));
   $('#today-btn').addEventListener('click', () => openDay(L.todayISO()));
   $('#date-picker').addEventListener('change', (e) => {
-    if (e.target.value) openDay(e.target.value);
+    if (e.target.value) jumpTo(e.target.value);
   });
 }
 
@@ -3007,14 +3032,22 @@ async function hydrateFeedItem(card) {
 }
 
 function renderCalendar() {
-  const [y, m] = state.calMonth.split('-').map(Number);
-  $('#calendar-title').textContent = monthFmt.format(new Date(y, m - 1, 1)) +
+  $('#calendar-title').textContent = buildCalendarGrid(
+    $('#calendar-grid'), state.calMonth,
+    (iso) => { openDay(iso); showView('entry'); }, state.date);
+  renderLegend();
+}
+
+/** Build one month grid (main calendar + jump-sheet mini calendar).
+ *  Returns the title text. onPick(iso) handles a day tap. */
+function buildCalendarGrid(grid, monthStr, onPick, selectedDate) {
+  const [y, m] = monthStr.split('-').map(Number);
+  const title = monthFmt.format(new Date(y, m - 1, 1)) +
     ' · ' + L.hebrewMonthsLabel(y, m);
   const idx = effectiveIndex();
   const freezes = new Set(idx.meta.freezes);
   const first = new Date(y, m - 1, 1);
   const startOffset = first.getDay(); // Sunday-first, like Waffle
-  const grid = $('#calendar-grid');
   grid.textContent = '';
   // Only the weeks this month actually spans (a fixed 42 left a whole
   // row of next-month days dangling under most months).
@@ -3031,6 +3064,7 @@ function renderCalendar() {
     const kidWeek = !kidBirthday && kidMiles.length > 0;
     btn.className = 'cal-day' +
       (d.getMonth() !== m - 1 ? ' other-month' : '') +
+      (iso === selectedDate ? ' selected' : '') +
       (iso === L.todayISO() ? ' today' : '') +
       (summary ? ' has-entry' : '') +
       (anniv ? ' anniversary' : '') +
@@ -3072,10 +3106,10 @@ function renderCalendar() {
       inner += '<span class="cal-dots"></span>';
     }
     btn.insertAdjacentHTML('beforeend', inner);
-    btn.addEventListener('click', () => { openDay(iso); showView('entry'); });
+    btn.addEventListener('click', () => onPick(iso));
     grid.appendChild(btn);
   }
-  renderLegend();
+  return title;
 }
 
 /** Cover photo for old index rows written before cover existed. */
@@ -3173,6 +3207,464 @@ async function freezeDay(date) {
 function renderStreakChip() {
   $('#streak-count').textContent = streakInfo().current;
 }
+
+
+/* =====================================================================
+ * Fast date jump — bottom sheet with smart input, timeline scrubber,
+ * quick chips and a mini calendar. The index is already local, so
+ * previewing a day is instant; visited entries are cached in memory
+ * (LRU) + localStorage, and neighbours are prefetched in the
+ * background so jumping feels immediate.
+ * ===================================================================== */
+
+const entryMemCache = L.createLruCache(40); // date -> entry
+const prefetchInFlight = new Set();
+const jumpState = {
+  month: null,        // YYYY-MM shown in the mini calendar
+  previewDate: null,  // date currently previewed in the sheet
+  model: null,        // timeline model while sheet is open
+  scrubMonth: null,   // last scrubbed month (haptic ticks)
+  suppressClickUntil: 0,
+};
+
+/** Remember a visited day; prune the localStorage entry cache (LRU,
+ *  never the open day or a dirty/unsynced day). */
+function touchEntryCache(date) {
+  const meta = LS.get('entryCacheMeta', {});
+  meta[date] = now();
+  const keep = [state.date];
+  LS.keys('dirty:').forEach((k) => {
+    if (LS.get(k, false)) keep.push(k.slice('dirty:'.length));
+  });
+  L.planEntryCachePrune(meta, keep, 60).forEach((d) => {
+    LS.del('entry:' + d);
+    LS.del('base:' + d);
+    LS.del('dirty:' + d);
+    delete meta[d];
+    entryMemCache.delete(d);
+  });
+  LS.set('entryCacheMeta', meta);
+}
+
+/** Background-prefetch neighbour days (±1, ±7) so the next jump or
+ *  swipe renders from cache with no waiting. Never touches a dirty
+ *  local day — unsynced typing always wins. */
+function prefetchNeighbors(date) {
+  const idx = effectiveIndex();
+  const targets = [-7, -1, 1, 7]
+    .map((n) => L.addDays(date, n))
+    .filter((d) => d <= L.todayISO() && d !== state.date &&
+      (idx.entries[d] || Math.abs(L.diffDays(date, d)) === 1) &&
+      !prefetchInFlight.has(d) && !LS.get('dirty:' + d, false));
+  if (!targets.length) return;
+  const run = () => {
+    targets.forEach(async (d) => {
+      if (prefetchInFlight.has(d)) return;
+      prefetchInFlight.add(d);
+      try {
+        const remote = await state.store.loadEntry(d);
+        if (LS.get('dirty:' + d, false)) return; // typed meanwhile: keep local
+        if (remote) {
+          entryMemCache.set(d, remote);
+          feedEntryCache.set(d, remote);
+          LS.set('entry:' + d, remote);
+          LS.set('base:' + d,
+            JSON.parse(JSON.stringify(stripTransient(remote))));
+          state.entryRevisions[d] = state.store.cachedEntryRevision(d);
+        } else if (!entryMemCache.has(d)) {
+          entryMemCache.set(d, L.emptyEntry(d)); // known-empty: instant
+        }
+      } catch (e) { /* prefetch is best-effort */ }
+      finally { prefetchInFlight.delete(d); }
+    });
+  };
+  if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 1500 });
+  else setTimeout(run, 350);
+}
+
+function jumpSummary(date) {
+  return effectiveIndex().entries[date] || null;
+}
+
+function jumpExcerpt(date) {
+  const e = entryMemCache.get(date) || feedEntryCache.get(date) ||
+    LS.get('entry:' + date, null);
+  if (!e) return '';
+  const t = (e.blocks || []).find(
+    (b) => b.type === 'text' && L.runsToText(b.runs).trim());
+  return t ? L.runsToText(t.runs).trim().slice(0, 90) : '';
+}
+
+/** Fill a preview card (sheet preview / scrubber floater) for a date. */
+function fillJumpPreview(el, date, compact) {
+  const summary = jumpSummary(date);
+  const anniv = L.anniversaryInfo(date);
+  el.textContent = '';
+  const cover = summary && (summary.cover || coverFromLocal(date));
+  if (cover) {
+    const img = document.createElement('img');
+    img.className = compact ? '' : 'jump-preview-thumb';
+    img.alt = '';
+    state.store.photoSrc({ fileId: cover })
+      .then((src) => { if (src && el.isConnected) img.src = src; })
+      .catch(() => img.remove());
+    el.appendChild(img);
+  }
+  const main = document.createElement('span');
+  main.className = 'jump-preview-main';
+  const title = document.createElement('span');
+  title.className = 'jump-preview-date';
+  title.textContent = dateFmt.format(L.parseISODate(date));
+  main.appendChild(title);
+  const sub = document.createElement('span');
+  sub.className = 'jump-preview-sub';
+  sub.textContent = L.formatHebrewDate(date) +
+    (anniv ? ' · ❤️ ' + anniv.count + ' חודשים יחד' : '') +
+    (summary && summary.title ? ' · ' + summary.title : '');
+  main.appendChild(sub);
+  const excerpt = jumpExcerpt(date);
+  if (excerpt && !compact) {
+    const ex = document.createElement('span');
+    ex.className = 'jump-preview-sub';
+    ex.textContent = excerpt;
+    main.appendChild(ex);
+  }
+  if (!compact && L.kidsAgeLine(date)) {
+    const kids = document.createElement('span');
+    kids.className = 'jump-preview-kids';
+    kids.textContent = L.kidsAgeLine(date);
+    main.appendChild(kids);
+  }
+  const st = document.createElement('span');
+  st.className = 'jump-preview-state ' + (summary ? 'has' : 'none');
+  st.textContent = summary
+    ? 'יש רשומה ✓' + (summary.photoCount ? ' · 🖼 ' + summary.photoCount : '')
+    : 'אין רשומה ביום הזה';
+  main.appendChild(st);
+  el.appendChild(main);
+}
+
+function showJumpPreview(date) {
+  jumpState.previewDate = date;
+  const el = $('#jump-preview');
+  if (!date) { el.hidden = true; return; }
+  fillJumpPreview(el, date, false);
+  el.hidden = false;
+}
+
+function jumpTo(date) {
+  if (!date) return;
+  closeJumpSheet();
+  showView('entry');
+  openDay(date);
+}
+
+function jumpChips() {
+  const today = L.todayISO();
+  const idx = effectiveIndex();
+  const dates = Object.keys(idx.entries).sort();
+  const chips = [
+    { label: 'היום', date: today },
+    { label: 'אתמול', date: L.addDays(today, -1) },
+    { label: 'לפני שבוע', date: L.addDays(today, -7) },
+    { label: 'לפני חודש', date: L.addMonthsClamped(today, -1) },
+    { label: 'לפני שנה', date: L.addMonthsClamped(today, -12) },
+  ];
+  const prevA = L.prevAnniversary(today);
+  const nextA = L.nextAnniversary(today);
+  if (prevA) chips.push({ label: '❤️ ט׳ הקודם · ' + prevA.count, date: prevA.date });
+  if (nextA && nextA.date !== today) {
+    chips.push({ label: '❤️ ט׳ הבא · ' + nextA.count, date: nextA.date });
+  }
+  L.KIDS.forEach((kid) => {
+    const nb = L.nextBirthday(kid, today);
+    chips.push({ label: '🎂 ' + kid.name + ' בן ' + nb.turning, date: nb.date });
+  });
+  if (dates.length) {
+    chips.push({ label: '🎲 רשומה אקראית', random: true });
+    chips.push({ label: 'היום הראשון ביומן', date: dates[0] });
+  } else {
+    chips.push({ label: 'היום הראשון ביומן', date: '2023-12-02' });
+  }
+  return chips;
+}
+
+function buildJumpChips() {
+  const wrap = $('#jump-chips');
+  wrap.textContent = '';
+  jumpChips().forEach((chip) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'jump-chip';
+    btn.textContent = chip.label;
+    btn.addEventListener('click', () => {
+      if (chip.random) {
+        const dates = Object.keys(effectiveIndex().entries);
+        if (!dates.length) return;
+        jumpTo(dates[Math.floor(Math.random() * dates.length)]);
+      } else {
+        jumpTo(chip.date);
+      }
+    });
+    wrap.appendChild(btn);
+  });
+}
+
+function buildJumpScrubber() {
+  const idx = effectiveIndex();
+  const model = L.timelineModel(idx.entries, L.todayISO());
+  jumpState.model = model;
+  // Density bars, one per month across the range.
+  const density = $('#jump-scrub-density');
+  density.textContent = '';
+  const startD = L.parseISODate(model.start);
+  const endD = L.parseISODate(model.end);
+  let y = startD.getFullYear(), m = startD.getMonth() + 1;
+  while (y < endD.getFullYear() ||
+         (y === endD.getFullYear() && m <= endD.getMonth() + 1)) {
+    const key = y + '-' + String(m).padStart(2, '0');
+    const bar = document.createElement('span');
+    const count = model.density[key] || 0;
+    bar.style.height = Math.max(8,
+      Math.round((count / model.maxDensity) * 100)) + '%';
+    bar.title = key + ' · ' + count;
+    density.appendChild(bar);
+    m++; if (m > 12) { m = 1; y++; }
+  }
+  // Anniversary hearts.
+  const hearts = $('#jump-scrub-hearts');
+  hearts.textContent = '';
+  model.hearts.forEach((h) => {
+    const s = document.createElement('span');
+    s.textContent = '❤️';
+    s.style.left = (L.timelineFraction(model, h.date) * 100) + '%';
+    s.title = h.count + ' חודשים יחד';
+    hearts.appendChild(s);
+  });
+  // Year ticks.
+  const years = $('#jump-scrub-years');
+  years.textContent = '';
+  L.timelineYearTicks(model).forEach((t) => {
+    const s = document.createElement('span');
+    s.textContent = t.year;
+    s.style.left = (Math.max(0.03, Math.min(0.97, t.fraction)) * 100) + '%';
+    years.appendChild(s);
+  });
+  const range = $('#jump-scrub-range');
+  range.value = Math.round(L.timelineFraction(model, state.date) * 1000);
+  jumpState.scrubMonth = state.date.slice(0, 7);
+}
+
+function scrubPreview(date, fraction) {
+  const el = $('#jump-scrub-preview');
+  fillJumpPreview(el, date, true);
+  el.style.left = (Math.max(0.14, Math.min(0.86, fraction)) * 100) + '%';
+  el.hidden = false;
+}
+
+function renderJumpCalendar() {
+  const title = buildCalendarGrid($('#jump-cal-grid'), jumpState.month,
+    (iso) => jumpTo(iso), state.date);
+  $('#jump-cal-title').textContent = title;
+}
+
+function shiftJumpMonth(delta) {
+  const [y, m] = jumpState.month.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  jumpState.month = d.getFullYear() + '-' +
+    String(d.getMonth() + 1).padStart(2, '0');
+  renderJumpCalendar();
+}
+
+function openJumpSheet() {
+  if (!state.started) return;
+  jumpState.month = state.date.slice(0, 7);
+  $('#jump-input').value = '';
+  buildJumpChips();
+  buildJumpScrubber();
+  renderJumpCalendar();
+  showJumpPreview(state.date);
+  $('#jump-scrub-preview').hidden = true;
+  $('#jump-overlay').hidden = false;
+  document.body.classList.add('jump-open');
+  // Desktop: type immediately. Mobile: don't pop the keyboard over
+  // the scrubber/calendar — Zak can tap the field when he wants it.
+  if (window.matchMedia && matchMedia('(pointer: fine)').matches) {
+    setTimeout(() => $('#jump-input').focus(), 60);
+  }
+}
+
+function closeJumpSheet() {
+  $('#jump-overlay').hidden = true;
+  document.body.classList.remove('jump-open');
+}
+
+function wireJump() {
+  const openBtn = $('#jump-open');
+  openBtn.addEventListener('click', openJumpSheet);
+  // Long-press the date header too (tap already opens; this covers
+  // the muscle memory from other apps).
+  let pressTimer = null;
+  openBtn.addEventListener('pointerdown', () => {
+    pressTimer = setTimeout(openJumpSheet, 500);
+  });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) =>
+    openBtn.addEventListener(ev, () => clearTimeout(pressTimer)));
+
+  $('#jump-close').addEventListener('click', closeJumpSheet);
+  $('#jump-overlay').addEventListener('click', (e) => {
+    if (e.target.id === 'jump-overlay') closeJumpSheet();
+  });
+
+  const input = $('#jump-input');
+  input.addEventListener('input', () => {
+    const parsed = L.parseJumpDate(input.value, L.todayISO());
+    showJumpPreview(parsed ? parsed.date : null);
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const parsed = L.parseJumpDate(input.value, L.todayISO());
+    if (parsed) jumpTo(parsed.date);
+    else toast('לא הצלחתי להבין את התאריך — נסו למשל 3/2/24');
+  });
+  $('#jump-preview').addEventListener('click', () => {
+    if (jumpState.previewDate) jumpTo(jumpState.previewDate);
+  });
+
+  const range = $('#jump-scrub-range');
+  range.addEventListener('input', () => {
+    const model = jumpState.model;
+    if (!model) return;
+    const fraction = Number(range.value) / 1000;
+    const date = L.timelineDateAt(model, fraction);
+    scrubPreview(date, fraction);
+    const month = date.slice(0, 7);
+    if (month !== jumpState.scrubMonth) {
+      jumpState.scrubMonth = month;
+      if (navigator.vibrate) navigator.vibrate(8); // month-boundary tick
+    }
+  });
+  range.addEventListener('change', () => {
+    const model = jumpState.model;
+    if (!model) return;
+    jumpTo(L.timelineDateAt(model, Number(range.value) / 1000));
+  });
+
+  $('#jump-prev-month').addEventListener('click', () => shiftJumpMonth(-1));
+  $('#jump-next-month').addEventListener('click', () => shiftJumpMonth(1));
+  // Swipe months in the mini calendar (left = next, Hebrew page turn).
+  let calTouch = null;
+  const grid = $('#jump-cal-grid');
+  grid.addEventListener('touchstart', (e) => {
+    calTouch = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: now() };
+  }, { passive: true });
+  grid.addEventListener('touchend', (e) => {
+    if (!calTouch) return;
+    const dx = e.changedTouches[0].clientX - calTouch.x;
+    const dy = e.changedTouches[0].clientY - calTouch.y;
+    const delta = L.swipeDayDelta(dx, dy, now() - calTouch.t);
+    calTouch = null;
+    if (delta) shiftJumpMonth(delta);
+  }, { passive: true });
+
+  // Desktop: Ctrl/Cmd+K opens, Esc closes (lightbox keeps its own Esc).
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault();
+      if ($('#jump-overlay').hidden) openJumpSheet();
+      else closeJumpSheet();
+    } else if (e.key === 'Escape' && !$('#jump-overlay').hidden) {
+      closeJumpSheet();
+    }
+  });
+
+  wireDaySwipe();
+}
+
+/** Swipe to move a day: edge swipe anywhere, or swipe on the date
+ *  header / photo grid. Never while selecting text, in the lightbox,
+ *  or with the jump sheet open. RTL: left = next day. */
+function wireDaySwipe() {
+  const view = $('#view-entry');
+  let start = null;
+  view.addEventListener('touchstart', (e) => {
+    if (!$('#jump-overlay').hidden || !$('#lightbox').hidden) return;
+    const t = e.touches[0];
+    const edge = t.clientX < 28 || t.clientX > window.innerWidth - 28;
+    const zone = e.target.closest &&
+      e.target.closest('.date-nav, .photo-group');
+    if (!edge && !zone) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    start = { x: t.clientX, y: t.clientY, t: now() };
+  }, { passive: true });
+  view.addEventListener('touchend', (e) => {
+    if (!start) return;
+    const t = e.changedTouches[0];
+    const delta = L.swipeDayDelta(
+      t.clientX - start.x, t.clientY - start.y, now() - start.t);
+    start = null;
+    if (!delta) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    jumpState.suppressClickUntil = now() + 400; // don't open lightbox too
+    if (navigator.vibrate) navigator.vibrate(10);
+    openDay(L.addDays(state.date, delta));
+  }, { passive: true });
+  view.addEventListener('click', (e) => {
+    if (now() < jumpState.suppressClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+}
+
+/** Elegant empty state for a past day with no entry (pre-migration),
+ *  with jumps to the nearest existing entries. */
+function renderEmptyPast() {
+  const el = $('#empty-past');
+  const isPastEmpty = state.date < L.todayISO() &&
+    state.entryLoadedFor === state.date &&
+    !L.entryHasContent(state.entry) && !jumpSummary(state.date);
+  if (!isPastEmpty) { el.hidden = true; el.dataset.date = ''; return; }
+  if (el.dataset.date === state.date && !el.hidden) return;
+  el.dataset.date = state.date;
+  el.hidden = false;
+  el.textContent = '';
+  const title = document.createElement('div');
+  title.className = 'empty-past-title';
+  title.textContent = 'אין כאן רשומה עדיין';
+  const sub = document.createElement('div');
+  sub.textContent =
+    'הרשומות הישנות יגיעו עם ההמרה מ־Waffle. אפשר לכתוב כאן בכל זאת — ' +
+    'זה יישמר כמו כל יום.';
+  el.append(title, sub);
+  const near = L.nearestEntryDates(
+    Object.keys(effectiveIndex().entries), state.date);
+  const btns = document.createElement('div');
+  btns.className = 'empty-past-btns';
+  if (near.before) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'jump-chip';
+    b.textContent = '› הרשומה הקודמת · ' +
+      dateFmt.format(L.parseISODate(near.before));
+    b.addEventListener('click', () => openDay(near.before));
+    btns.appendChild(b);
+  }
+  if (near.after) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'jump-chip';
+    b.textContent = 'הרשומה הבאה · ' +
+      dateFmt.format(L.parseISODate(near.after)) + ' ‹';
+    b.addEventListener('click', () => openDay(near.after));
+    btns.appendChild(b);
+  }
+  if (btns.children.length) el.appendChild(btns);
+}
+
 
 /* =====================================================================
  * Navigation / chrome
@@ -3499,6 +3991,7 @@ async function startApp() {
   wireEditor();
   wireChrome();
   wireLightbox();
+  wireJump();
   await openDay(L.todayISO());
   renderStreakChip();
   startPolling();
