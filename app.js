@@ -2068,7 +2068,51 @@ function photoGroupElement(photos) {
 
 /* ---------------- lightbox ---------------- */
 
-const lightbox = { photos: [], index: 0 };
+const lightbox = {
+  photos: [], index: 0,
+  scale: 1, pan: { x: 0, y: 0 }, // pinch / double-tap zoom state
+  suppressClickUntil: 0,
+};
+
+function lbMediaEl() {
+  const block = lightbox.photos[lightbox.index];
+  return block && block.type === 'video' ? $('#lb-video') : $('#lb-img');
+}
+
+function lbApplyTransform(extra) {
+  const el = lbMediaEl();
+  if (!el) return;
+  const e = extra || {};
+  const x = lightbox.pan.x + (e.x || 0);
+  const y = lightbox.pan.y + (e.y || 0);
+  const s = lightbox.scale * (e.scale == null ? 1 : e.scale);
+  el.style.transform =
+    'translate(' + x + 'px,' + y + 'px) scale(' + s + ')';
+}
+
+function lbResetZoom(animate) {
+  lightbox.scale = 1;
+  lightbox.pan = { x: 0, y: 0 };
+  const el = lbMediaEl();
+  if (!el) return;
+  el.style.transition = animate ? 'transform 0.28s cubic-bezier(0.2,0.8,0.25,1)' : '';
+  lbApplyTransform();
+  if (animate) {
+    setTimeout(() => { el.style.transition = ''; }, 300);
+  }
+}
+
+function lbResetChrome() {
+  const lb = $('#lightbox');
+  lb.style.background = '';
+  lb.querySelectorAll('.lb-btn,.lb-counter,.lb-footer').forEach((n) => {
+    n.style.opacity = '';
+    n.style.pointerEvents = '';
+  });
+  [$('#lb-img'), $('#lb-video')].forEach((el) => {
+    if (el) { el.style.transition = ''; el.style.transform = ''; }
+  });
+}
 
 async function openLightbox(photos, index) {
   const viewable = (photos || []).filter((b) => b.fileId || b.localPreview);
@@ -2095,6 +2139,27 @@ function closeLightbox() {
   document.body.classList.remove('lb-open');
   $('#lb-img').removeAttribute('src');
   stopLightboxVideo();
+  lightbox.scale = 1;
+  lightbox.pan = { x: 0, y: 0 };
+  lbResetChrome();
+}
+
+/** Animated dismissal after a drag: fling the media off in the drag
+ *  direction while the backdrop finishes fading, then close. */
+function dismissLightboxAnimated(direction) {
+  const lb = $('#lightbox');
+  const el = lbMediaEl();
+  const h = window.innerHeight || 800;
+  if (el) {
+    el.style.transition = 'transform 0.24s ease-in';
+    lbApplyTransform({ y: direction * h * 0.85, scale: 0.92 });
+  }
+  lb.style.transition = 'background 0.24s ease-in';
+  lb.style.background = 'rgba(5,4,3,0)';
+  setTimeout(() => {
+    lb.style.transition = '';
+    closeLightbox();
+  }, 240);
 }
 
 async function showLightboxPhoto() {
@@ -2104,6 +2169,10 @@ async function showLightboxPhoto() {
   const video = $('#lb-video');
   const isVideo = block.type === 'video';
   stopLightboxVideo();
+  lightbox.scale = 1;
+  lightbox.pan = { x: 0, y: 0 };
+  lbResetChrome();
+  $('#lb-drag-handle').hidden = !isVideo;
   img.hidden = isVideo;
   img.alt = block.name || (isVideo ? 'סרטון' : 'תמונה');
   img.removeAttribute('src');
@@ -2157,6 +2226,7 @@ function lightboxStep(delta) {
 function wireLightbox() {
   $('#lb-close').addEventListener('click', closeLightbox);
   $('#lightbox').addEventListener('click', (e) => {
+    if (Date.now() < lightbox.suppressClickUntil) return;
     if (e.target.id === 'lightbox') closeLightbox();
   });
   // RTL: "next" is to the left, like turning a Hebrew page.
@@ -2174,18 +2244,224 @@ function wireLightbox() {
     else if (e.key === 'ArrowLeft') lightboxStep(1);
     else if (e.key === 'ArrowRight') lightboxStep(-1);
   });
-  let touchX = null;
+
+  /* ---- gestures: drag down/up to dismiss, swipe to navigate,
+   * pinch + double-tap to zoom, drag to pan while zoomed.
+   * Pointer Events cover touch and mouse with one code path. ---- */
   const lb = $('#lightbox');
-  lb.addEventListener('touchstart', (e) => {
-    touchX = e.target.id === 'lb-video' ? null : e.touches[0].clientX;
-  }, { passive: true });
-  lb.addEventListener('touchend', (e) => {
-    if (touchX === null) return;
-    const dx = e.changedTouches[0].clientX - touchX;
-    touchX = null;
-    if (Math.abs(dx) < 48) return;
-    lightboxStep(dx < 0 ? 1 : -1); // swipe left = next
-  }, { passive: true });
+  const pointers = new Map(); // pointerId -> {x, y}
+  let gesture = null; // active single-pointer drag
+  let pinch = null;   // active two-pointer pinch
+  let lastTap = { t: 0, x: 0, y: 0 };
+
+  function isVideo() {
+    const b = lightbox.photos[lightbox.index];
+    return !!(b && b.type === 'video');
+  }
+  function chromeFade(alpha) {
+    lb.querySelectorAll('.lb-btn,.lb-counter,.lb-footer').forEach((n) => {
+      n.style.opacity = String(alpha);
+      n.style.pointerEvents = alpha < 0.4 ? 'none' : '';
+    });
+  }
+  function springBack() {
+    const el = lbMediaEl();
+    if (el) {
+      el.style.transition = 'transform 0.3s cubic-bezier(0.2,0.9,0.25,1.15)';
+      lbApplyTransform();
+      setTimeout(() => { el.style.transition = ''; }, 320);
+    }
+    lb.style.transition = 'background 0.3s ease';
+    lb.style.background = '';
+    setTimeout(() => { lb.style.transition = ''; }, 320);
+    chromeFade(1);
+    setTimeout(() => lbResetChrome(), 320);
+  }
+  function velocity(samples, axis) {
+    // px/ms over the last ~100ms of movement.
+    if (!samples || samples.length < 2) return 0;
+    const last = samples[samples.length - 1];
+    let first = samples[0];
+    for (let i = samples.length - 1; i >= 0; i--) {
+      if (last.t - samples[i].t <= 100) first = samples[i];
+      else break;
+    }
+    const dt = last.t - first.t;
+    if (dt <= 0) return 0;
+    return (last[axis] - first[axis]) / dt;
+  }
+  function clampPanNow() {
+    const el = lbMediaEl();
+    if (!el) return;
+    // Fitted size = layout size (transform doesn't affect offset*).
+    lightbox.pan = L.clampLightboxPan(
+      lightbox.pan, lightbox.scale,
+      el.offsetWidth, el.offsetHeight,
+      window.innerWidth, window.innerHeight);
+  }
+
+  lb.addEventListener('pointerdown', (e) => {
+    if ($('#lightbox').hidden) return;
+    // Chrome buttons keep their own clicks; the video surface keeps
+    // its controls (dismissal for video starts on the drag handle
+    // or the backdrop, handled below by target check).
+    if (e.target.closest('.lb-btn,.lb-footer')) return;
+    if (e.target.id === 'lb-video') return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { lb.setPointerCapture(e.pointerId); } catch (err) { /* noop */ }
+    if (pointers.size === 2 && !isVideo()) {
+      // Second finger: switch from drag to pinch.
+      const pts = Array.from(pointers.values());
+      pinch = {
+        startDist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+        startScale: lightbox.scale,
+        lastMid: { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 },
+      };
+      gesture = null;
+      lbResetChrome();
+      lbApplyTransform();
+      return;
+    }
+    if (pointers.size > 1) return;
+    gesture = {
+      id: e.pointerId,
+      startX: e.clientX, startY: e.clientY,
+      axis: null, moved: false,
+      startPan: { x: lightbox.pan.x, y: lightbox.pan.y },
+      samples: [{ x: e.clientX, y: e.clientY, t: performance.now() }],
+    };
+    const el = lbMediaEl();
+    if (el) { el.style.transition = ''; el.classList.add('lb-dragging'); }
+  });
+
+  lb.addEventListener('pointermove', (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pinch && pointers.size >= 2) {
+      const pts = Array.from(pointers.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+      lightbox.scale = L.pinchScale(pinch.startScale, pinch.startDist, dist);
+      lightbox.pan.x += mid.x - pinch.lastMid.x;
+      lightbox.pan.y += mid.y - pinch.lastMid.y;
+      pinch.lastMid = mid;
+      if (lightbox.scale <= 1.001) { lightbox.scale = 1; lightbox.pan = { x: 0, y: 0 }; }
+      clampPanNow();
+      lbApplyTransform();
+      return;
+    }
+    if (!gesture || e.pointerId !== gesture.id) return;
+    const dx = e.clientX - gesture.startX;
+    const dy = e.clientY - gesture.startY;
+    gesture.samples.push({ x: e.clientX, y: e.clientY, t: performance.now() });
+    if (gesture.samples.length > 24) gesture.samples.shift();
+    if (!gesture.axis) gesture.axis = L.lightboxAxisLock(dx, dy);
+    if (!gesture.axis) return;
+    gesture.moved = true;
+    if (e.cancelable) e.preventDefault();
+
+    if (lightbox.scale > 1.001 && !isVideo()) {
+      // Zoomed: drag pans the photo, never dismisses/navigates.
+      lightbox.pan = {
+        x: gesture.startPan.x + dx,
+        y: gesture.startPan.y + dy,
+      };
+      clampPanNow();
+      lbApplyTransform();
+      return;
+    }
+    if (gesture.axis === 'y') {
+      const v = L.lightboxDragVisual(dy, window.innerHeight);
+      lbApplyTransform({ y: v.translateY, scale: v.scale });
+      lb.style.background = 'rgba(5,4,3,' + v.backdropAlpha.toFixed(3) + ')';
+      chromeFade(v.chromeAlpha);
+    } else {
+      // Horizontal: follow the finger toward the neighbour.
+      lbApplyTransform({ x: dx * 0.92 });
+    }
+  });
+
+  function endPointer(e, cancelled) {
+    const wasPinch = !!pinch;
+    pointers.delete(e.pointerId);
+    if (wasPinch) {
+      if (pointers.size < 2) {
+        pinch = null;
+        if (lightbox.scale <= 1.001) lbResetZoom(true);
+        // Remaining finger starts fresh; don't let it jump-drag.
+        gesture = null;
+        lightbox.suppressClickUntil = Date.now() + 350;
+      }
+      return;
+    }
+    if (!gesture || e.pointerId !== gesture.id) return;
+    const g = gesture;
+    gesture = null;
+    const el = lbMediaEl();
+    if (el) el.classList.remove('lb-dragging');
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+
+    if (cancelled || !g.moved) {
+      if (g.moved) springBack();
+      // Double-tap / double-click toggles zoom (photos only).
+      if (!cancelled && !g.moved && !isVideo() &&
+          (e.target.id === 'lb-img')) {
+        const t = performance.now();
+        if (t - lastTap.t < 320 &&
+            Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
+          lastTap = { t: 0, x: 0, y: 0 };
+          lightbox.scale = L.doubleTapZoomScale(lightbox.scale);
+          if (lightbox.scale === 1) {
+            lightbox.pan = { x: 0, y: 0 };
+          } else {
+            // Pan toward the tapped point, clamped to overflow.
+            lightbox.pan = {
+              x: (window.innerWidth / 2 - e.clientX) * (lightbox.scale - 1) / lightbox.scale,
+              y: (window.innerHeight / 2 - e.clientY) * (lightbox.scale - 1) / lightbox.scale,
+            };
+            clampPanNow();
+          }
+          if (el) el.style.transition = 'transform 0.28s cubic-bezier(0.2,0.8,0.25,1)';
+          lbApplyTransform();
+          setTimeout(() => { if (el) el.style.transition = ''; }, 300);
+          lightbox.suppressClickUntil = Date.now() + 350;
+        } else {
+          lastTap = { t: t, x: e.clientX, y: e.clientY };
+        }
+      }
+      return;
+    }
+    lightbox.suppressClickUntil = Date.now() + 350;
+
+    if (lightbox.scale > 1.001 && !isVideo()) {
+      clampPanNow();
+      lbApplyTransform();
+      return; // was panning
+    }
+    if (g.axis === 'y') {
+      const decision = L.lightboxDismissDecision(
+        dy, velocity(g.samples, 'y'), window.innerHeight);
+      if (decision.close) dismissLightboxAnimated(decision.direction);
+      else springBack();
+    } else {
+      const step = L.lightboxNavDecision(dx, velocity(g.samples, 'x'));
+      if (step !== 0 && lightbox.photos.length > 1) {
+        lbResetChrome();
+        lightboxStep(step);
+      } else {
+        springBack();
+      }
+    }
+  }
+  lb.addEventListener('pointerup', (e) => endPointer(e, false));
+  lb.addEventListener('pointercancel', (e) => endPointer(e, true));
+  // Native image drag / long-press callout would fight the gesture.
+  lb.addEventListener('dragstart', (e) => e.preventDefault());
+  lb.addEventListener('contextmenu', (e) => {
+    if (e.target.id === 'lb-img') e.preventDefault();
+  });
 }
 
 /**

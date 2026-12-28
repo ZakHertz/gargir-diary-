@@ -951,3 +951,28 @@ body.jump-open { overflow: hidden; }
   background: #000; border-radius: 8px;
 }
 #lb-video[hidden], #lb-img[hidden] { display: none; }
+
+/* ---------- lightbox gestures: drag to dismiss, pinch zoom ---------- */
+#lightbox { touch-action: none; overscroll-behavior: contain; }
+#lb-img {
+  touch-action: none; cursor: grab; will-change: transform;
+  -webkit-user-select: none; user-select: none;
+}
+#lb-img.lb-dragging { cursor: grabbing; }
+#lb-video { touch-action: auto; will-change: transform; }
+/* Videos keep their controls: dismissal starts from this handle
+   (or the backdrop), never from the player surface itself. */
+#lb-drag-handle {
+  position: absolute; z-index: 3; top: calc(8px + env(safe-area-inset-top));
+  inset-inline: 0; margin-inline: auto; width: 120px; height: 34px;
+  touch-action: none; cursor: grab;
+}
+#lb-drag-handle::after {
+  content: ""; position: absolute; top: 6px; inset-inline: 0;
+  margin-inline: auto; width: 44px; height: 5px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.45);
+}
+#lb-drag-handle[hidden] { display: none; }
+#lightbox .lb-btn, #lightbox .lb-counter, #lightbox .lb-footer {
+  transition: opacity 0.18s ease;
+}

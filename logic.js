@@ -4070,6 +4070,88 @@
   }
 
 
+  /* ---------------- lightbox gestures ---------------- */
+
+  /** Axis lock for a lightbox drag: once the finger has moved past
+   *  the slop, commit to the dominant axis so a mostly-vertical
+   *  drag dismisses and a mostly-horizontal one navigates, without
+   *  diagonal wobble flipping mid-gesture. Returns 'x' | 'y' | null. */
+  function lightboxAxisLock(dx, dy, slop) {
+    var s = slop == null ? 10 : slop;
+    var ax = Math.abs(dx), ay = Math.abs(dy);
+    if (Math.max(ax, ay) < s) return null;
+    return ay >= ax ? 'y' : 'x';
+  }
+
+  /** Follow-finger visuals for a vertical dismiss drag: the photo
+   *  tracks the finger 1:1, shrinks a touch, and the backdrop fades
+   *  in proportion to how far it has travelled. */
+  function lightboxDragVisual(dy, viewportH) {
+    var h = Math.max(1, viewportH || 800);
+    var frac = Math.min(1, Math.abs(dy) / (h * 0.6));
+    return {
+      translateY: dy,
+      scale: 1 - Math.min(0.12, (Math.abs(dy) / h) * 0.18),
+      backdropAlpha: 0.97 * (1 - 0.78 * frac),
+      chromeAlpha: 1 - frac,
+    };
+  }
+
+  /** On release: close if dragged past the distance threshold, or
+   *  flicked fast enough in the drag direction. A strong flick back
+   *  toward centre cancels even a long drag. velocityY is px/ms. */
+  function lightboxDismissDecision(dy, velocityY, viewportH) {
+    var h = Math.max(1, viewportH || 800);
+    var threshold = Math.min(140, h * 0.22);
+    var dir = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+    if (!dir) return { close: false, direction: 0, threshold: threshold };
+    var v = velocityY || 0;
+    if (v * dir < -0.45) {
+      return { close: false, direction: dir, threshold: threshold };
+    }
+    var close = Math.abs(dy) >= threshold ||
+      (Math.abs(dy) >= 24 && v * dir >= 0.55);
+    return { close: close, direction: dir, threshold: threshold };
+  }
+
+  /** Horizontal release: navigate on distance or a quick flick. */
+  function lightboxNavDecision(dx, velocityX) {
+    var dir = dx < 0 ? 1 : dx > 0 ? -1 : 0; // swipe left = next (RTL page turn)
+    if (!dir) return 0;
+    var v = velocityX || 0;
+    if (Math.abs(dx) >= 64) return dir;
+    if (Math.abs(dx) >= 24 && v * (dx > 0 ? 1 : -1) >= 0.5) return dir;
+    return 0;
+  }
+
+  function clampLightboxScale(scale) {
+    return Math.min(4, Math.max(1, scale || 1));
+  }
+
+  /** Pinch: scale follows the finger-distance ratio, clamped 1–4. */
+  function pinchScale(startScale, startDistance, distance) {
+    if (!startDistance || startDistance <= 0) return clampLightboxScale(startScale);
+    return clampLightboxScale((startScale || 1) * (distance / startDistance));
+  }
+
+  /** Double-tap toggles between fit and a comfortable zoom. */
+  function doubleTapZoomScale(scale) {
+    return (scale || 1) > 1.05 ? 1 : 2.5;
+  }
+
+  /** Keep a zoomed photo's pan within its overflow so it can never
+   *  be dragged off-screen and lost. imgW/imgH are the fitted
+   *  (scale=1) display size. */
+  function clampLightboxPan(pan, scale, imgW, imgH, viewW, viewH) {
+    var s = clampLightboxScale(scale);
+    var maxX = Math.max(0, ((imgW || 0) * s - (viewW || 0)) / 2);
+    var maxY = Math.max(0, ((imgH || 0) * s - (viewH || 0)) / 2);
+    return {
+      x: Math.min(maxX, Math.max(-maxX, (pan && pan.x) || 0)) + 0,
+      y: Math.min(maxY, Math.max(-maxY, (pan && pan.y) || 0)) + 0,
+    };
+  }
+
   var api = {
     toISODate: toISODate, todayISO: todayISO, parseISODate: parseISODate,
     addDays: addDays, diffDays: diffDays, weekKey: weekKey,
@@ -4159,6 +4241,14 @@
     createLruCache: createLruCache,
     planEntryCachePrune: planEntryCachePrune,
     swipeDayDelta: swipeDayDelta,
+    lightboxAxisLock: lightboxAxisLock,
+    lightboxDragVisual: lightboxDragVisual,
+    lightboxDismissDecision: lightboxDismissDecision,
+    lightboxNavDecision: lightboxNavDecision,
+    clampLightboxScale: clampLightboxScale,
+    pinchScale: pinchScale,
+    doubleTapZoomScale: doubleTapZoomScale,
+    clampLightboxPan: clampLightboxPan,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
