@@ -98,7 +98,19 @@ python3 -m http.server 8000
    ובחר את הפרויקט **Gargir diary**.
 2. **APIs & Services → Library**, חפש **Google Photos Picker API**
    ולחץ **Enable**.
-3. זהו. אין צורך לשנות מסך הסכמה או Client ID.
+3. **Google Auth Platform → Data access → Add or remove scopes**,
+   הוסף את ההרשאה
+   `https://www.googleapis.com/auth/photospicker.mediaitems.readonly`
+   (אם היא לא מופיעה ברשימה, הדבק אותה ידנית), ואז **Update** ו־**Save**.
+   בלי הצעד הזה Google עלול לדחות את הבקשה ב־`invalid_scope` /
+   `access_denied`, גם כשה־API מופעל.
+4. **Google Auth Platform → Audience**: אם סטטוס הפרסום הוא
+   **Testing**, ודא שהחשבון שממנו בוחרים תמונות נמצא ב־**Test users**.
+5. אין צורך לשנות Client ID.
+
+באייפון: אם הדפדפן חוסם טאב חדש, היומן ינווט באותו טאב ל־Google
+Photos וימשיך את הבחירה אוטומטית כשתחזור ליומן. שגיאה אחרונה של
+Google Photos (עם קוד מדויק) מופיעה בשורת האבחון בלשונית הרצף.
 
 בפעם הראשונה שלוחצים על הכפתור, Google יבקש הרשאה נוספת
 (`photospicker.mediaitems.readonly`). ההרשאה הזו צרה בכוונה:

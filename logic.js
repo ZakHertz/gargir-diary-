@@ -891,17 +891,23 @@
     return 'נשמר ב־Drive ✓' +
       (ms === null || ms === undefined ? '' : ' ' + formatDurationMs(ms));
   }
-  /** One-line diagnostics Zak can read back: mode + timings. */
+  /** One-line diagnostics Zak can read back: mode + timings + Photos. */
   function formatDiagnostics(d) {
     d = d || {};
     var mode = d.mode === 'p2p' ? 'ישיר ⚡'
       : d.mode === 'connecting' ? 'מתחבר ישירות…'
       : d.mode === 'searching' ? 'מחפש את המכשיר השני…'
       : 'Drive';
-    return 'סנכרון: ' + mode +
+    var out = 'סנכרון: ' + mode +
       ' · בדיקה כל ' + formatDurationMs(d.pollMs) +
       ' · העלאה ' + formatDurationMs(d.uploadMs) +
       ' · הורדה ' + formatDurationMs(d.downloadMs);
+    var pe = d.pickerError;
+    if (pe && (pe.code || pe.kind || pe.message)) {
+      out += ' · Google Photos: ' +
+        [pe.code, pe.kind, pe.message].filter(Boolean).join(' ');
+    }
+    return out;
   }
 
   /** Sanitize a remote-caret/typing presence payload (P2P or signal). */
@@ -1686,8 +1692,20 @@
    * the user to pickerUri to choose photos in Google Photos itself,
    * poll until mediaItemsSet, list the chosen items, download each
    * baseUrl + '=d'. The app only ever sees photos the user explicitly
-   * picked — that is the whole point of the Picker scope. Pure parsing
-   * here; fetch/session flow in app.js. */
+   * picked — that is the whole point of the Picker scope.
+   *
+   * iOS Safari popup rules drive the orchestration below:
+   *   - With a cached Photos token, open a blank tab synchronously in
+   *     the click, then navigate it to pickerUri/autoclose.
+   *   - Without one, do NOT open that blank tab first: Google Identity
+   *     Services needs the click's popup slot for consent, and iOS may
+   *     block the second popup. Get the token, create the session, try
+   *     a new tab, and if that is blocked navigate the same tab. The
+   *     pending session is persisted before either navigation, so the
+   *     flow resumes on return/reload (iOS may discard the journal tab
+   *     while the picker is open).
+   * Dependencies (window/fetch/storage/token) are injected by app.js;
+   * tests mock every failure mode in Node. */
 
   /** Google duration string ('5s', '1.5s') -> milliseconds, or null. */
   function parseDurationMs(v) {
@@ -1738,12 +1756,570 @@
     return item.baseUrl + (item.type === 'VIDEO' ? '=dv' : '=d');
   }
 
+  /**
+   * Ordered download candidates. '=d' is the original (EXIF except
+   * location) and is always tried first. Some browser/CORS paths fail
+   * on '=d' while Google's sized JPEG endpoint succeeds, so fall back
+   * to a large 2048px JPEG rather than losing the pick entirely.
+   */
+  function pickerDownloadUrls(item) {
+    if (!item || !item.baseUrl) return [];
+    if (item.type === 'VIDEO') return [item.baseUrl + '=dv'];
+    return [item.baseUrl + '=d', item.baseUrl + '=w2048-h2048'];
+  }
+
+  function pickerUrlHost(url) {
+    var m = /^https:\/\/([^/?#]+)(?:[/?#]|$)/i.exec(String(url || ''));
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  /** Only ever navigate to Google's own picker host. */
+  function isValidPickerUri(url) {
+    return pickerUrlHost(url) === 'photos.google.com';
+  }
+
+  /**
+   * Only ever send the OAuth bearer token to Google media hosts.
+   * A tampered baseUrl must not become a token-exfiltration channel.
+   */
+  function isValidPickerBaseUrl(url) {
+    var host = pickerUrlHost(url);
+    return !!host && (host === 'googleusercontent.com' ||
+      /\.googleusercontent\.com$/.test(host));
+  }
+
   /** Is this the "Photos Picker API not enabled in the project" error? */
   function isPhotosApiNotEnabled(status, body) {
     var s = String(body || '');
     return /SERVICE_DISABLED|has not been used in project|is disabled/i.test(s) ||
       (status === 403 && /photospicker|Photos Picker API/i.test(s) &&
        /not enabled|disabled/i.test(s));
+  }
+
+  /** Parse Google's JSON error envelope, when present. */
+  function parseGoogleApiError(body) {
+    if (!body) return {};
+    var obj = body;
+    if (typeof body === 'string') {
+      try { obj = JSON.parse(body); } catch (e) { return {}; }
+    }
+    var err = (obj && obj.error) || {};
+    if (typeof err === 'string') return { code: err };
+    var details = Array.isArray(err.details) ? err.details : [];
+    var reason = null;
+    details.forEach(function (d) {
+      if (!reason && d && typeof d.reason === 'string') reason = d.reason;
+    });
+    return {
+      code: reason || (typeof err.status === 'string' ? err.status : null),
+      status: typeof err.code === 'number' ? err.code : null,
+      message: typeof err.message === 'string' ? err.message : null,
+    };
+  }
+
+  var PICKER_ERROR_HE = {
+    popup_blocked: 'הדפדפן חסם את חלון Google Photos',
+    consent_denied: 'ההרשאה ל־Google Photos לא אושרה',
+    scope_not_configured: 'הרשאת Google Photos לא מוגדרת במסך ההסכמה',
+    scope_not_granted: 'ההרשאה ל־Google Photos לא ניתנה',
+    api_not_enabled: 'צריך להפעיל את Google Photos Picker API בפרויקט Gargir diary',
+    session_create_failed: 'יצירת חלון הבחירה ב־Google Photos נכשלה',
+    session_expired: 'חלון הבחירה ב־Google Photos פג — נסו שוב',
+    polling_timeout: 'פג זמן הבחירה ב־Google Photos — נסו שוב',
+    download_cors: 'הורדת התמונה מ־Google Photos נחסמה בדפדפן',
+    download_failed: 'הורדת תמונה מ־Google Photos נכשלה',
+    token_failed: 'קבלת הרשאת Google Photos נכשלה',
+    unauthorized: 'הרשאת Google Photos פגה — נסו שוב',
+    needs_user_gesture: 'לחצו שוב על Google Photos כדי להמשיך את הבחירה',
+    network: 'אין חיבור ל־Google Photos — נסו שוב כשיש קליטה',
+    invalid_picker_uri: 'Google החזיר קישור בחירה לא תקין',
+    invalid_base_url: 'Google החזיר קישור תמונה לא תקין',
+    unknown: 'הבחירה מ־Google Photos נכשלה — נסו שוב',
+  };
+
+  /**
+   * Classify any Picker-flow failure into a stable kind + exact code.
+   * The toast shows short Hebrew + this code; diagnostics persist it.
+   * Nothing here includes tokens or response bodies beyond Google's
+   * own error code/message.
+   */
+  function classifyPickerError(err, stage) {
+    err = err || {};
+    var st = stage || err.stage || null;
+    var parsed = parseGoogleApiError(err.body);
+    var rawCode = err.code || err.type || err.error || parsed.code || null;
+    var status = err.status || parsed.status || null;
+    var text = [rawCode, err.message, err.error_description, parsed.message,
+      typeof err.body === 'string' ? err.body : '']
+      .filter(Boolean).join(' ');
+    var kind = err.kind || null;
+
+    if (!kind) {
+      if (rawCode === 'popup_failed_to_open' || rawCode === 'popup_blocked') {
+        kind = st === 'token' ? 'token_failed' : 'popup_blocked';
+      } else if (rawCode === 'popup_closed') {
+        kind = 'consent_denied';
+      } else if (/ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficient.*scope|scope.*insufficient/i.test(text)) {
+        kind = 'scope_not_granted';
+      } else if (/invalid_scope|unauthorized_client|scope.*not.*(configured|allowed)|not.*configured.*scope/i.test(text)) {
+        kind = 'scope_not_configured';
+      } else if (isPhotosApiNotEnabled(status, text)) {
+        kind = 'api_not_enabled';
+      } else if (/access_denied|consent_required|interaction_required|login_required/i.test(text)) {
+        kind = 'consent_denied';
+      } else if (rawCode === 'needs_user_gesture') {
+        kind = 'needs_user_gesture';
+      } else if (rawCode === 'picker_timeout' || st === 'polling-timeout') {
+        kind = 'polling_timeout';
+      } else if (status === 404 && (st === 'polling' || st === 'resume')) {
+        kind = 'session_expired';
+      } else if (status === 401 || rawCode === 'UNAUTHENTICATED') {
+        kind = 'unauthorized';
+      } else if (st === 'download') {
+        kind = (!status && /failed to fetch|network|cors|load failed/i.test(text))
+          ? 'download_cors' : 'download_failed';
+      } else if (st === 'create-session') {
+        kind = 'session_create_failed';
+      } else if (st === 'token') {
+        kind = 'token_failed';
+      } else if (!status && /failed to fetch|network|load failed/i.test(text)) {
+        kind = 'network';
+      } else {
+        kind = 'unknown';
+      }
+    }
+
+    var code = rawCode || (status ? String(status) : null);
+    if (kind === 'api_not_enabled' && /SERVICE_DISABLED/i.test(text)) {
+      code = 'SERVICE_DISABLED';
+    }
+    if (status && code && String(code) !== String(status) &&
+        kind !== 'consent_denied' && kind !== 'scope_not_configured') {
+      code = status + ' ' + code;
+    }
+    var message = PICKER_ERROR_HE[kind] || PICKER_ERROR_HE.unknown;
+    return {
+      kind: kind,
+      code: code,
+      status: status,
+      stage: st,
+      message: message,
+      detail: parsed.message || err.error_description || err.message || null,
+      toast: message + (code ? ' (' + code + ')' : ''),
+    };
+  }
+
+  /** Validate/normalize a persisted pending Picker session. */
+  function normalizePickerPending(p) {
+    if (!p || typeof p !== 'object') return null;
+    if (typeof p.sessionId !== 'string' || !p.sessionId) return null;
+    if (typeof p.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(p.date)) {
+      return null;
+    }
+    return {
+      sessionId: p.sessionId,
+      pickerUri: typeof p.pickerUri === 'string' ? p.pickerUri : null,
+      date: p.date,
+      createdAt: Number(p.createdAt) || 0,
+      deadlineAt: Number(p.deadlineAt) || 0,
+      pollIntervalMs: Math.max(1000, Number(p.pollIntervalMs) || 3000),
+      stage: p.stage === 'ready' ? 'ready' : 'picking',
+    };
+  }
+
+  function pickerFlowError(kind, code, stage, message) {
+    var err = new Error(message || kind);
+    err.kind = kind;
+    err.code = code || kind;
+    err.stage = stage || null;
+    return err;
+  }
+
+  /**
+   * Orchestrate the whole Picker flow with injected dependencies.
+   * deps: now, sleep, storage{get,set,clear}, hasToken,
+   * getToken({force,interactive}), invalidateToken, api(path,opts,token),
+   * fetchBytes(url,token)->{ok,status,blob,contentType}, makeFile,
+   * addFiles(files,date), openBlankTab, openTab(url),
+   * navigateTab(tab,url)->bool, navigateSameTab(url), toast,
+   * onError(info,err), logError(info,err)
+   */
+  function createGooglePhotosPicker(deps) {
+    var active = null;
+    var activeSessionId = null;
+
+    function nowMs() { return deps.now ? deps.now() : Date.now(); }
+    function sleep(ms) {
+      return deps.sleep ? deps.sleep(ms)
+        : new Promise(function (r) { setTimeout(r, ms); });
+    }
+    function pending() { return normalizePickerPending(deps.storage.get()); }
+    function savePending(p) { deps.storage.set(p); }
+    function clearPending() { deps.storage.clear(); }
+
+    function fail(err, stage) {
+      var info = classifyPickerError(err, stage);
+      info.at = nowMs();
+      if (deps.logError) deps.logError(info, err);
+      if (deps.onError) deps.onError(info, err);
+      if (deps.toast) deps.toast(info.toast);
+      return info;
+    }
+
+    function tokenFor(tokenRef, interactive, force, forceConsent) {
+      if (tokenRef.token && !force) return Promise.resolve(tokenRef.token);
+      return Promise.resolve(deps.getToken({
+        force: !!force, interactive: !!interactive,
+        forceConsent: !!forceConsent,
+      })).then(function (token) {
+        if (!token) {
+          throw pickerFlowError('token_failed', 'no_access_token', 'token',
+            'Google did not return a Photos access token');
+        }
+        tokenRef.token = token;
+        return token;
+      });
+    }
+
+    function isAuthRetryable(err) {
+      if (!err) return false;
+      if (err.status === 401) return true;
+      var text = String(err.code || '') + ' ' + String(err.body || '') +
+        ' ' + String(err.message || '');
+      return err.status === 403 &&
+        /ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficient.*scope/i.test(text);
+    }
+
+    /** Picker API call with exactly one fresh-token retry on 401 /
+     * insufficient-scope 403 (forceConsent for the latter). */
+    function apiWithRetry(path, opts, tokenRef, interactive, stage) {
+      return tokenFor(tokenRef, interactive, false).then(function (token) {
+        return deps.api(path, opts || {}, token);
+      }).catch(function (err) {
+        if (!isAuthRetryable(err)) throw err;
+        if (deps.invalidateToken) deps.invalidateToken();
+        tokenRef.token = null;
+        return tokenFor(tokenRef, interactive, true,
+          err.status === 403).then(function (token) {
+          return deps.api(path, opts || {}, token);
+        });
+      }).catch(function (err) {
+        if (err && !err.stage) err.stage = stage;
+        throw err;
+      });
+    }
+
+    function deleteSessionQuietly(sessionId, tokenRef, interactive) {
+      return apiWithRetry('sessions/' + encodeURIComponent(sessionId),
+        { method: 'DELETE' }, tokenRef, interactive, 'delete-session')
+        .catch(function () { /* cleanup only; never mask the result */ });
+    }
+
+    function downloadOne(item, tokenRef, interactive) {
+      if (!isValidPickerBaseUrl(item.baseUrl)) {
+        return Promise.reject(pickerFlowError(
+          'invalid_base_url', 'invalid_base_url', 'download',
+          'Refusing to send the Photos token to a non-Google media host'));
+      }
+      var urls = pickerDownloadUrls(item);
+      var refreshed = false;
+      var lastErr = null;
+
+      function attempt(index) {
+        if (index >= urls.length) throw lastErr ||
+          pickerFlowError('download_failed', 'download_failed', 'download');
+        return tokenFor(tokenRef, interactive, false).then(function (token) {
+          return deps.fetchBytes(urls[index], token);
+        }).then(function (res) {
+          if (res && res.ok && res.blob && res.blob.size > 0) {
+            return deps.makeFile(res.blob, item, urls[index], res.contentType);
+          }
+          var err = new Error('photo download failed: ' +
+            (res && res.status ? res.status : 'empty response'));
+          err.status = res && res.status ? res.status : null;
+          err.stage = 'download';
+          throw err;
+        }).catch(function (err) {
+          if (err && !err.stage) err.stage = 'download';
+          lastErr = err;
+          if (isAuthRetryable(err) && !refreshed) {
+            refreshed = true;
+            if (deps.invalidateToken) deps.invalidateToken();
+            tokenRef.token = null;
+            return tokenFor(tokenRef, interactive, true,
+              err.status === 403).then(function () {
+              return attempt(index); // same URL once with the fresh token
+            });
+          }
+          return attempt(index + 1); // '=d' -> sized JPEG fallback
+        });
+      }
+      return attempt(0);
+    }
+
+    function importSession(p, tokenRef, interactive, initialSession) {
+      var session = initialSession || null;
+      var deadline = p.deadlineAt || (nowMs() + 10 * 60 * 1000);
+
+      function poll() {
+        if (session && session.mediaItemsSet) return Promise.resolve(session);
+        return apiWithRetry('sessions/' + encodeURIComponent(p.sessionId),
+          {}, tokenRef, interactive, 'polling').then(function (raw) {
+          session = parsePickerSession(raw) || session;
+          if (session && session.mediaItemsSet) {
+            p.stage = 'ready';
+            savePending(p);
+            return session;
+          }
+          if (nowMs() >= deadline) {
+            throw pickerFlowError('polling_timeout', 'picker_timeout',
+              'polling-timeout', 'Picker session timed out');
+          }
+          var wait = Math.min(
+            (session && session.pollIntervalMs) || p.pollIntervalMs || 3000,
+            Math.max(0, deadline - nowMs()));
+          return sleep(wait).then(poll);
+        });
+      }
+
+      return poll().then(function () {
+        var items = [];
+        function page(pageToken) {
+          var q = 'mediaItems?sessionId=' + encodeURIComponent(p.sessionId) +
+            '&pageSize=100' + (pageToken
+              ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+          return apiWithRetry(q, {}, tokenRef, interactive, 'list-items')
+            .then(function (raw) {
+              var parsed = parsePickerMediaItems(raw);
+              items.push.apply(items, parsed.items);
+              return parsed.nextPageToken ? page(parsed.nextPageToken) : items;
+            });
+        }
+        return page(null);
+      }).then(function (items) {
+        var photos = items.filter(function (i) { return i.type === 'PHOTO'; });
+        var videos = items.length - photos.length;
+        if (!photos.length) {
+          clearPending();
+          return deleteSessionQuietly(p.sessionId, tokenRef, interactive)
+            .then(function () {
+              if (deps.toast) {
+                deps.toast(videos
+                  ? 'נבחרו רק סרטונים — עדיין לא נתמך'
+                  : 'לא נבחרו תמונות');
+              }
+              return { imported: 0, videos: videos, failures: 0 };
+            });
+        }
+        if (deps.toast) {
+          deps.toast('מוריד ' + photos.length + ' תמונות מ־Google Photos…');
+        }
+        var files = [];
+        var failures = [];
+        var chain = Promise.resolve();
+        photos.forEach(function (item) {
+          chain = chain.then(function () {
+            return downloadOne(item, tokenRef, interactive)
+              .then(function (file) { files.push(file); })
+              .catch(function (err) { failures.push(err); });
+          });
+        });
+        return chain.then(function () {
+          if (!files.length) {
+            // Keep the pending session: tapping again re-lists it and
+            // gets fresh baseUrls instead of forcing a re-pick.
+            p.stage = 'ready';
+            savePending(p);
+            throw failures[0] || pickerFlowError(
+              'download_failed', 'download_failed', 'download');
+          }
+          return Promise.resolve(deps.addFiles(files, p.date))
+            .then(function () {
+              clearPending();
+              return deleteSessionQuietly(p.sessionId, tokenRef, interactive);
+            })
+            .then(function () {
+              if (failures.length) {
+                var info = classifyPickerError(failures[0], 'download');
+                info.at = nowMs();
+                if (deps.logError) deps.logError(info, failures[0]);
+                if (deps.onError) deps.onError(info, failures[0]);
+                if (deps.toast) {
+                  deps.toast('נוספו ' + files.length + ' תמונות, אבל ' +
+                    failures.length + ' נכשלו (' + (info.code || info.kind) + ')');
+                }
+              } else if (videos && deps.toast) {
+                deps.toast('דולגו ' + videos + ' סרטונים (עדיין לא נתמך)');
+              }
+              return {
+                imported: files.length, videos: videos,
+                failures: failures.length,
+              };
+            });
+        });
+      });
+    }
+
+    function navigateToPicker(p, tab) {
+      var autocloseUrl = p.pickerUri.replace(/\/+$/, '') + '/autoclose';
+      if (tab) {
+        var ok = false;
+        try { ok = deps.navigateTab(tab, autocloseUrl); } catch (e) { ok = false; }
+        if (ok) return 'tab';
+      }
+      var opened = null;
+      try { opened = deps.openTab(autocloseUrl); } catch (e) { opened = null; }
+      if (opened) return 'tab';
+      // Popup blocked (classic iOS after async work): same-tab is the
+      // reliable route. No /autoclose here — that could close the only
+      // tab; pending state resumes the flow when Zak returns.
+      if (deps.toast) {
+        deps.toast('פותח את Google Photos באותו טאב — אחרי הבחירה חזרו ליומן');
+      }
+      deps.navigateSameTab(p.pickerUri);
+      return 'same-tab';
+    }
+
+    function runStart(date, tab) {
+      var tokenRef = { token: null };
+      var navigated = false;
+      if (deps.toast) deps.toast('מתחבר ל־Google Photos…');
+      return tokenFor(tokenRef, true, false).then(function () {
+        return apiWithRetry('sessions', {
+          method: 'POST',
+          body: JSON.stringify({ pickingConfig: { maxItemCount: '50' } }),
+        }, tokenRef, true, 'create-session');
+      }).then(function (raw) {
+        var session = parsePickerSession(raw);
+        if (!session || !session.pickerUri) {
+          throw pickerFlowError('session_create_failed', 'no_picker_session',
+            'create-session', 'Google did not return a picker session');
+        }
+        if (!isValidPickerUri(session.pickerUri)) {
+          throw pickerFlowError('invalid_picker_uri', 'invalid_picker_uri',
+            'create-session', 'Unexpected pickerUri host');
+        }
+        var p = {
+          sessionId: session.id,
+          pickerUri: session.pickerUri,
+          date: date,
+          createdAt: nowMs(),
+          deadlineAt: nowMs() + session.timeoutMs,
+          pollIntervalMs: session.pollIntervalMs,
+          stage: 'picking',
+        };
+        activeSessionId = p.sessionId;
+        savePending(p); // before navigation: reload/discard can resume
+        var where = navigateToPicker(p, tab);
+        navigated = true;
+        if (where === 'same-tab') return { redirected: true, pending: p };
+        if (deps.toast) {
+          deps.toast('בחרו תמונות ב־Google Photos, ואז חזרו לכאן');
+        }
+        return importSession(p, tokenRef, true, session);
+      }).catch(function (err) {
+        if (tab && !navigated) {
+          try { tab.close(); } catch (e) { /* already gone */ }
+        }
+        var info = classifyPickerError(err);
+        if (info.kind !== 'download_failed' &&
+            info.kind !== 'download_cors' &&
+            info.kind !== 'invalid_base_url') {
+          clearPending();
+        }
+        fail(err);
+        return { error: info };
+      });
+    }
+
+    function runResume(p, opts, tab) {
+      var interactive = !!(opts && opts.interactive);
+      var tokenRef = { token: null };
+      activeSessionId = p.sessionId;
+      return tokenFor(tokenRef, interactive, false).then(function () {
+        return apiWithRetry('sessions/' + encodeURIComponent(p.sessionId),
+          {}, tokenRef, interactive, 'resume');
+      }).then(function (raw) {
+        var session = parsePickerSession(raw);
+        if (!session) {
+          throw pickerFlowError('session_expired', 'invalid_session',
+            'resume', 'Picker session could not be read');
+        }
+        if (session.pickerUri) p.pickerUri = session.pickerUri;
+        p.pollIntervalMs = session.pollIntervalMs;
+        if (!session.mediaItemsSet && interactive && opts.reopen &&
+            p.pickerUri && isValidPickerUri(p.pickerUri)) {
+          var where = navigateToPicker(p, tab);
+          if (where === 'same-tab') return { redirected: true, pending: p };
+          if (deps.toast) {
+            deps.toast('בחרו תמונות ב־Google Photos, ואז חזרו לכאן');
+          }
+        } else if (tab) {
+          try { tab.close(); } catch (e) { /* already gone */ }
+        }
+        return importSession(p, tokenRef, interactive, session);
+      }).catch(function (err) {
+        if (tab) {
+          try { tab.close(); } catch (e) { /* already gone */ }
+        }
+        var info = classifyPickerError(err);
+        if (info.kind === 'session_expired' ||
+            info.kind === 'polling_timeout') {
+          clearPending();
+        }
+        fail(err);
+        return { error: info };
+      });
+    }
+
+    function track(promise) {
+      active = promise;
+      function done() { if (active === promise) active = null; }
+      promise.then(done, done);
+      return promise;
+    }
+
+    return {
+      pending: pending,
+      isActive: function () { return !!active; },
+
+      /** Click entry point. Synchronous popup handling is deliberate. */
+      start: function (date) {
+        if (active) return active;
+        var existing = pending();
+        if (existing) {
+          return this.resume({ interactive: true, reopen: true });
+        }
+        // Cached token: reserve the picker tab inside the click.
+        // No token: leave the popup slot for GIS consent (see header).
+        var tab = null;
+        if (deps.hasToken && deps.hasToken()) {
+          try { tab = deps.openBlankTab(); } catch (e) { tab = null; }
+        }
+        return track(runStart(date, tab));
+      },
+
+      /** Boot/pageshow/click resume of a persisted session. */
+      resume: function (opts) {
+        opts = opts || {};
+        if (active) return active;
+        var p = pending();
+        if (!p) return Promise.resolve({ resumed: false });
+        if (!opts.interactive && !(deps.hasToken && deps.hasToken())) {
+          var err = pickerFlowError('needs_user_gesture',
+            'needs_user_gesture', 'token',
+            'Photos token needs a user tap to renew');
+          var info = fail(err);
+          return Promise.resolve({ resumed: false, error: info });
+        }
+        var tab = null;
+        if (opts.interactive && opts.reopen && p.stage === 'picking' &&
+            deps.hasToken && deps.hasToken()) {
+          try { tab = deps.openBlankTab(); } catch (e) { tab = null; }
+        }
+        return track(runResume(p, opts, tab));
+      },
+    };
   }
 
 
@@ -1943,7 +2519,14 @@
     parseDurationMs: parseDurationMs, parsePickerSession: parsePickerSession,
     parsePickerMediaItems: parsePickerMediaItems,
     pickerDownloadUrl: pickerDownloadUrl,
+    pickerDownloadUrls: pickerDownloadUrls,
+    isValidPickerUri: isValidPickerUri,
+    isValidPickerBaseUrl: isValidPickerBaseUrl,
     isPhotosApiNotEnabled: isPhotosApiNotEnabled,
+    parseGoogleApiError: parseGoogleApiError,
+    classifyPickerError: classifyPickerError,
+    normalizePickerPending: normalizePickerPending,
+    createGooglePhotosPicker: createGooglePhotosPicker,
     ANNIVERSARY: ANNIVERSARY,
     isHebrewLeapYear: isHebrewLeapYear,
     hebrewMonthsInYear: hebrewMonthsInYear,

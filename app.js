@@ -955,6 +955,7 @@ function renderDiagnostics() {
     pollMs: pollDelay(),
     uploadMs: state.diag.uploadMs,
     downloadMs: state.diag.downloadMs,
+    pickerError: LS.get('googlePhotosLastError', null),
   });
 }
 
@@ -2231,7 +2232,10 @@ function wireEditor() {
  * consecutive blocks, so they immediately group into one grid; uploads
  * then run one by one (gentler on flaky reception than parallel).
  */
-async function addPhotos(files) {
+async function addPhotos(files, targetDate) {
+  // Google Photos picks belong to the day the button was tapped on,
+  // even if Zak wandered to another day while choosing/downloading.
+  if (targetDate && targetDate !== state.date) await openDay(targetDate);
   const batchAt = now();
   const blocks = files.map((file, i) => ({
     id: uid(), type: 'photo', author: state.author, lastEditor: state.author,
@@ -2502,12 +2506,19 @@ async function addAudioNote(file, duration) {
  * taps "Google Photos", never at sign-in. The Picker only ever exposes
  * photos he explicitly selects in Google Photos; chosen originals are
  * downloaded and copied into the day folder like any other photo, so
- * the journal stays self-contained in Drive. */
+ * the journal stays self-contained in Drive.
+ *
+ * iOS flow (logic.js createGooglePhotosPicker): cached token -> blank
+ * tab synchronously in the click; no token -> GIS consent gets the
+ * popup slot first, then picker tab or same-tab fallback with the
+ * session persisted in localStorage and resumed on return/reload. */
 
 const PHOTOS_SCOPE =
   'https://www.googleapis.com/auth/photospicker.mediaitems.readonly';
 let photosTokenClient = null;
-let photosToken = null; // {token, expiresAt} memory + LS
+let photosToken = null; // {token, expiresAt} memory + LS 'authPhotos'
+let photosTokenRequest = null; // single-flight, never stack popups
+let googlePhotosPicker = null;
 
 function storedPhotosToken() {
   if (photosToken && photosToken.expiresAt > now()) return photosToken.token;
@@ -2519,135 +2530,273 @@ function storedPhotosToken() {
   return null;
 }
 
-function requestPhotosToken() {
+function invalidatePhotosToken() {
+  photosToken = null;
+  LS.del('authPhotos');
+}
+
+function ensurePhotosTokenClient() {
+  if (photosTokenClient) return photosTokenClient;
+  if (!window.google || !google.accounts || !google.accounts.oauth2) {
+    return null;
+  }
+  photosTokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: CONFIG.CLIENT_ID,
+    scope: PHOTOS_SCOPE,
+    include_granted_scopes: true,
+    callback: () => {}, // replaced per-request below
+  });
+  return photosTokenClient;
+}
+
+/** Preload GIS + the Photos token client so the tap can open its
+ * consent popup inside the user gesture (iOS popup rules). */
+function preloadPhotosAuth() {
+  if (DEMO_MODE) return;
+  initAuth().then(() => ensurePhotosTokenClient()).catch(() => {});
+}
+
+function photosOAuthError(resp) {
+  const err = new Error(
+    'Google Photos OAuth failed: ' +
+    ((resp && (resp.error_description || resp.error)) || 'unknown'));
+  err.code = (resp && resp.error) || 'oauth_failed';
+  err.error_description = resp && resp.error_description;
+  err.stage = 'token';
+  return err;
+}
+
+/**
+ * Photos token, separate from the Drive token.
+ * - Cached token wins (no popup at all).
+ * - Non-interactive callers (boot resume) never trigger a popup:
+ *   they get a needs_user_gesture error and the pending session waits
+ *   for Zak's tap on the Google Photos button.
+ * - First grant uses prompt:'consent' so the new scope is explicit;
+ *   later renewals use prompt:'' with the account hint.
+ * - The granted scope is verified; a token without the Picker scope
+ *   is treated as scope_not_granted, not sent to the API.
+ */
+function requestPhotosToken(opts = {}) {
   const existing = storedPhotosToken();
-  if (existing) return Promise.resolve(existing);
-  return (async () => {
-    await initAuth();
-    if (!photosTokenClient) {
-      photosTokenClient = google.accounts.oauth2.initTokenClient({
-        client_id: CONFIG.CLIENT_ID,
-        scope: PHOTOS_SCOPE,
-        callback: () => {},
-      });
+  if (existing && !opts.force) return Promise.resolve(existing);
+  if (!opts.interactive) {
+    const err = new Error('Photos token needs a user tap to renew');
+    err.kind = 'needs_user_gesture';
+    err.code = 'needs_user_gesture';
+    err.stage = 'token';
+    return Promise.reject(err);
+  }
+  if (photosTokenRequest) return photosTokenRequest;
+
+  const startRequest = () => {
+    const client = ensurePhotosTokenClient();
+    if (!client) {
+      const err = new Error('Google sign-in library did not load');
+      err.code = 'gis_not_loaded';
+      err.stage = 'token';
+      return Promise.reject(err);
     }
     const email = (LS.get('auth', {}) || {}).email;
-    const resp = await new Promise((resolve, reject) => {
-      photosTokenClient.callback = (r) => {
-        if (r && r.access_token) resolve(r);
-        else reject(new Error('OAuth failed: ' + JSON.stringify(r)));
+    const grantedBefore = LS.get('authPhotosGranted', false);
+    return new Promise((resolve, reject) => {
+      client.callback = (resp) => {
+        if (!resp || !resp.access_token) {
+          reject(photosOAuthError(resp));
+          return;
+        }
+        const scopes = String(resp.scope || '').split(/\s+/);
+        const granted = scopes.includes(PHOTOS_SCOPE) ||
+          (google.accounts.oauth2.hasGrantedAllScopes &&
+            google.accounts.oauth2.hasGrantedAllScopes(resp, PHOTOS_SCOPE));
+        if (!granted) {
+          const err = new Error(
+            'Google returned a token without the Photos Picker scope');
+          err.kind = 'scope_not_granted';
+          err.code = 'scope_not_granted';
+          err.stage = 'token';
+          reject(err);
+          return;
+        }
+        const lifetimeMs = Math.max(
+          30000, ((resp.expires_in || 3600) * 1000) - 60000);
+        photosToken = {
+          token: resp.access_token,
+          expiresAt: now() + lifetimeMs,
+        };
+        LS.set('authPhotos', photosToken);
+        LS.set('authPhotosGranted', true);
+        resolve(photosToken.token);
       };
-      photosTokenClient.error_callback = reject;
-      photosTokenClient.requestAccessToken({
-        prompt: '', hint: email || undefined,
+      client.error_callback = (resp) => {
+        const err = new Error(
+          'Google Photos OAuth popup failed: ' +
+          ((resp && resp.type) || 'unknown'));
+        err.type = (resp && resp.type) || 'unknown';
+        err.code = err.type;
+        err.stage = 'token';
+        reject(err);
+      };
+      // Called synchronously from the click when GIS is preloaded.
+      client.requestAccessToken({
+        prompt: grantedBefore && !opts.forceConsent ? '' : 'consent',
+        hint: email || undefined,
         include_granted_scopes: true,
       });
     });
-    photosToken = {
-      token: resp.access_token,
-      expiresAt: now() + ((resp.expires_in || 3600) * 1000) - 60000,
-    };
-    LS.set('authPhotos', photosToken);
-    return photosToken.token;
-  })();
+  };
+
+  // If GIS is already loaded, requestAccessToken runs in this call
+  // stack (inside the tap). Only a cold GIS load goes async first.
+  photosTokenRequest = ensurePhotosTokenClient()
+    ? startRequest()
+    : initAuth().then(startRequest);
+  photosTokenRequest
+    .catch((err) => {
+      // A denied/misconfigured scope must re-show consent next tap,
+      // not silently retry prompt:'' forever.
+      if (err && /access_denied|invalid_scope|scope_not_granted/
+          .test(String(err.code || err.kind || ''))) {
+        LS.del('authPhotosGranted');
+        invalidatePhotosToken();
+      }
+    })
+    .finally(() => { photosTokenRequest = null; })
+    .catch(() => {});
+  return photosTokenRequest;
 }
 
 async function photosApi(path, opts, token) {
-  const res = await fetch('https://photospicker.googleapis.com/v1/' + path, {
-    ...opts,
-    headers: {
-      Authorization: 'Bearer ' + token,
-      'Content-Type': 'application/json',
-      ...((opts && opts.headers) || {}),
-    },
-  });
+  let res;
+  try {
+    res = await fetch('https://photospicker.googleapis.com/v1/' + path, {
+      ...opts,
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': 'application/json',
+        ...((opts && opts.headers) || {}),
+      },
+    });
+  } catch (err) {
+    // Stage is attached by the orchestrator (create-session/polling/…);
+    // classifyPickerError still maps fetch failures to network/CORS.
+    throw err;
+  }
   if (!res.ok) {
-    const body = (await res.text()).slice(0, 800);
-    const err = new Error('Photos Picker API ' + res.status + ': ' + body);
+    const body = (await res.text()).slice(0, 1200);
+    const parsed = L.parseGoogleApiError(body);
+    const err = new Error('Photos Picker API ' + res.status + ': ' +
+      (parsed.message || body.slice(0, 300)));
     err.status = res.status;
     err.body = body;
+    err.code = parsed.code;
     throw err;
   }
   return res.status === 204 ? null : res.json();
+}
+
+function recordPickerError(info, err) {
+  // Exact code for Zak to read back; never tokens or photo data.
+  console.warn('Google Photos picker failed', info, err);
+  LS.set('googlePhotosLastError', {
+    at: info.at || now(),
+    kind: info.kind,
+    code: info.code,
+    status: info.status,
+    stage: info.stage,
+    message: info.message,
+    detail: info.detail ? String(info.detail).slice(0, 300) : null,
+  });
+  renderDiagnostics();
+}
+
+function pickerFileFromBlob(blob, item, url, contentType) {
+  let filename = item.filename || 'google-photo.jpg';
+  const type = contentType || blob.type || item.mimeType || 'image/jpeg';
+  // Sized fallback is JPEG even when the original was HEIC.
+  if (/image\/jpeg/i.test(type) && /\.(heic|heif)$/i.test(filename)) {
+    filename = filename.replace(/\.(heic|heif)$/i, '.jpg');
+  }
+  return new File([blob], filename, { type });
+}
+
+function getGooglePhotosPicker() {
+  if (googlePhotosPicker) return googlePhotosPicker;
+  googlePhotosPicker = L.createGooglePhotosPicker({
+    now,
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    storage: {
+      get: () => LS.get('googlePhotosPending', null),
+      set: (v) => LS.set('googlePhotosPending', v),
+      clear: () => LS.del('googlePhotosPending'),
+    },
+    hasToken: () => !!storedPhotosToken(),
+    getToken: (opts) => requestPhotosToken(opts),
+    invalidateToken: invalidatePhotosToken,
+    api: photosApi,
+    fetchBytes: async (url, token) => {
+      const res = await fetch(url, {
+        headers: { Authorization: 'Bearer ' + token },
+      });
+      return {
+        ok: res.ok,
+        status: res.status,
+        contentType: res.headers.get('content-type') || '',
+        blob: res.ok ? await res.blob() : null,
+      };
+    },
+    makeFile: pickerFileFromBlob,
+    addFiles: (files, date) => addPhotos(files, date),
+    openBlankTab: () => {
+      const tab = window.open('about:blank', '_blank');
+      if (tab) {
+        try {
+          tab.document.title = 'Google Photos';
+          tab.document.body.textContent = 'פותח את Google Photos…';
+          tab.document.body.style.cssText =
+            'font-family:system-ui;background:#141210;color:#f5efe6;' +
+            'display:grid;place-items:center;min-height:100vh;margin:0';
+        } catch (e) { /* blank tab is still usable without the label */ }
+      }
+      return tab;
+    },
+    openTab: (url) => window.open(url, '_blank'),
+    navigateTab: (tab, url) => {
+      if (!tab || tab.closed) return false;
+      tab.location = url;
+      return true;
+    },
+    navigateSameTab: (url) => { window.location.assign(url); },
+    toast,
+    onError: recordPickerError,
+    logError: (info, err) => console.warn('Google Photos:', info, err),
+  });
+  return googlePhotosPicker;
 }
 
 async function pickFromGooglePhotos() {
   if (DEMO_MODE) { toast('Google Photos זמין רק עם חשבון Google מחובר'); return; }
   const btn = $('#google-photos');
   btn.disabled = true;
-  // Open the picker tab synchronously (popup blockers, esp. iOS Safari,
-  // kill window.open after awaits); navigate it once the session exists.
-  const pickerTab = window.open('about:blank', '_blank');
   try {
-    toast('מתחבר ל־Google Photos…');
-    const token = await requestPhotosToken();
-    let session = L.parsePickerSession(await photosApi('sessions', {
-      method: 'POST',
-      body: JSON.stringify({ pickingConfig: { maxItemCount: '50' } }),
-    }, token));
-    if (!session || !session.pickerUri) throw new Error('no picker session');
-    const pickerUrl = session.pickerUri + '/autoclose';
-    if (pickerTab) pickerTab.location = pickerUrl;
-    else window.open(pickerUrl, '_blank');
-    toast('בחרו תמונות ב־Google Photos, ואז חזרו לכאן');
-
-    const deadline = now() + session.timeoutMs;
-    while (!session.mediaItemsSet) {
-      if (now() > deadline) throw new Error('picker timeout');
-      await new Promise((r) => setTimeout(r, session.pollIntervalMs));
-      session = L.parsePickerSession(
-        await photosApi('sessions/' + session.id, {}, token)) || session;
-    }
-
-    const items = [];
-    let pageToken = null;
-    do {
-      const q = 'mediaItems?sessionId=' + encodeURIComponent(session.id) +
-        '&pageSize=100' +
-        (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
-      const page = L.parsePickerMediaItems(await photosApi(q, {}, token));
-      items.push(...page.items);
-      pageToken = page.nextPageToken;
-    } while (pageToken);
-    photosApi('sessions/' + session.id, { method: 'DELETE' }, token)
-      .catch(() => {});
-
-    const photos = items.filter((i) => i.type === 'PHOTO');
-    const videos = items.length - photos.length;
-    if (!photos.length) {
-      toast(videos ? 'נבחרו רק סרטונים — עדיין לא נתמך' : 'לא נבחרו תמונות');
-      return;
-    }
-    toast('מוריד ' + photos.length + ' תמונות מ־Google Photos…');
-    const files = [];
-    for (const item of photos) {
-      const res = await fetch(L.pickerDownloadUrl(item), {
-        headers: { Authorization: 'Bearer ' + token },
-      });
-      if (!res.ok) throw new Error('photo download failed: ' + res.status);
-      const blob = await res.blob();
-      files.push(new File([blob], item.filename,
-        { type: item.mimeType || blob.type || 'image/jpeg' }));
-    }
-    await addPhotos(files); // existing grid/upload pipeline + attribution
-    if (videos) toast('דולגו ' + videos + ' סרטונים (עדיין לא נתמך)');
-  } catch (err) {
-    console.warn('Google Photos picker failed', err);
-    if (pickerTab && !pickerTab.closed) pickerTab.close();
-    if (L.isPhotosApiNotEnabled(err.status, err.body)) {
-      toast('צריך להפעיל את Google Photos Picker API בפרויקט Gargir diary ' +
-        'ב־Google Cloud (פעם אחת) — ההוראות ב־README');
-    } else if (err.status === 401) {
-      LS.del('authPhotos');
-      photosToken = null;
-      toast('ההרשאה ל־Google Photos פגה — נסו שוב');
-    } else {
-      toast('הבחירה מ־Google Photos נכשלה — נסו שוב');
-    }
+    // start() handles the iOS popup ordering synchronously; do not
+    // await anything before calling it.
+    await getGooglePhotosPicker().start(state.date);
   } finally {
     btn.disabled = false;
   }
 }
+
+/** Resume a persisted Picker session (return from same-tab picker,
+ * iOS tab discard/reload, or picker tab still open in background). */
+function resumeGooglePhotos(opts = {}) {
+  if (DEMO_MODE || !state.started) return Promise.resolve();
+  const picker = getGooglePhotosPicker();
+  if (!picker.pending() || picker.isActive()) return Promise.resolve();
+  return picker.resume(opts).catch((err) =>
+    console.warn('Google Photos resume failed', err));
+}
+
 
 /* =====================================================================
  * Feed / calendar / streak views
@@ -3186,11 +3335,21 @@ function signOut() {
   stopPolling();
   stopP2P();
   const auth = LS.get('auth', null);
+  const photosAuth = LS.get('authPhotos', null);
   LS.del('auth');
   LS.del('signedIn');
+  LS.del('authPhotos');
+  LS.del('authPhotosGranted');
+  LS.del('googlePhotosPending');
+  LS.del('googlePhotosLastError');
+  photosToken = null;
   clearTimeout(renewalTimer);
-  if (auth && auth.token && window.google && google.accounts.oauth2.revoke) {
-    google.accounts.oauth2.revoke(auth.token, () => {});
+  if (window.google && google.accounts.oauth2.revoke) {
+    if (auth && auth.token) google.accounts.oauth2.revoke(auth.token, () => {});
+    if (photosAuth && photosAuth.token &&
+        photosAuth.token !== (auth && auth.token)) {
+      google.accounts.oauth2.revoke(photosAuth.token, () => {});
+    }
   }
   location.reload();
 }
@@ -3237,6 +3396,18 @@ async function startApp() {
   await openDay(L.todayISO());
   renderStreakChip();
   startPolling();
+  renderDiagnostics();
+
+  // Google Photos: preload GIS for the tap, and resume any persisted
+  // Picker session (same-tab return / iOS tab discard). Returning to
+  // this tab also resumes polling if the picker finished meanwhile.
+  preloadPhotosAuth();
+  resumeGooglePhotos({ interactive: false });
+  window.addEventListener('pageshow', () =>
+    resumeGooglePhotos({ interactive: false }));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) resumeGooglePhotos({ interactive: false });
+  });
 
   // Refresh the index from the store in the background.
   try {
