@@ -1,7 +1,13 @@
 /* Service worker: cache the app shell so the journal opens offline.
  * Journal data itself lives in localStorage + Drive, never in this cache.
+ *
+ * Update policy (Zak must actually receive fixes on refresh):
+ * network-first with HTTP-cache revalidation for the shell, so a plain
+ * refresh always runs the newest code when online; the cache is only an
+ * offline fallback. skipWaiting + clients.claim make a new worker take
+ * over immediately, and app.js reloads once when that happens.
  * Bump CACHE_VERSION whenever shell files change. */
-const CACHE_VERSION = 'zyj-shell-v2';
+const CACHE_VERSION = 'zyj-shell-v3';
 const SHELL = [
   '.',
   'index.html',
@@ -9,7 +15,6 @@ const SHELL = [
   'logic.js',
   'app.js',
   'manifest.json',
-  'icons/icon.svg',
   'icons/icon.svg',
 ];
 
@@ -36,10 +41,11 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (event.request.method !== 'GET') return;
 
-  // Network-first for the shell (fresh code when online), cache fallback
-  // offline. This avoids being stuck on a stale app version.
   event.respondWith(
-    fetch(event.request)
+    // 'no-cache' revalidates with the server instead of trusting the
+    // HTTP cache (GitHub Pages serves max-age=600) — stale code was a
+    // real suspect when fixes "didn't show up" on the phone.
+    fetch(event.request, { cache: 'no-cache' })
       .then((res) => {
         const copy = res.clone();
         caches.open(CACHE_VERSION).then((cache) => cache.put(event.request, copy));

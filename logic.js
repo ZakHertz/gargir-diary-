@@ -59,25 +59,58 @@
   /**
    * Title to show for an entry: the manual title if one was written,
    * otherwise the Hebrew weekday, derived from the date at display time.
-   * Deriving (instead of storing) means the auto-title can never cause a
-   * sync conflict, and clearing a manual title brings the weekday back.
+   * The editor shows this as the field's real value (Zak asked for the
+   * weekday to be written by itself, not typed by him), but it is stored
+   * as empty text with author null — "auto" — so two devices can never
+   * fight over it and clearing a manual title brings the weekday back.
    */
   function displayTitle(titleText, iso) {
     var t = (titleText || '').trim();
     return t || weekdayTitle(iso);
   }
 
+  /**
+   * Is this stored title the automatic weekday (i.e. not really written
+   * by anyone)? True when empty, or when it literally equals the weekday
+   * name — e.g. a title Zak typed by hand before auto-titles existed.
+   * An auto-title alone never makes a day count for the streak.
+   */
+  function isAutoTitle(titleText, iso) {
+    var t = (titleText || '').trim();
+    return !t || t === weekdayTitle(iso);
+  }
+
+  /**
+   * What to store for a title field value: '' (auto) when the field is
+   * empty or still shows the untouched weekday, otherwise the typed text.
+   */
+  function storedTitleText(fieldValue, iso) {
+    return isAutoTitle(fieldValue, iso) ? '' : fieldValue;
+  }
+
   /* ---------------- photo grouping ---------------- */
+
+  function isEmptyTextBlock(b) {
+    return !!b && b.type === 'text' && !b.conflictOf &&
+      runsToText(b.runs).trim().length === 0;
+  }
 
   /**
    * Group consecutive photo blocks so they render as one Waffle-style
-   * grid. Text (and conflict copies) break a run. Data model unchanged:
+   * grid. Real text (and conflict copies) break a run; EMPTY text blocks
+   * do not — an empty paragraph sitting between photos (very common:
+   * Enter, then add photos one by one) is absorbed into the grid instead
+   * of shattering it into single photos. Empty paragraphs elsewhere are
+   * likewise not rendered, except a single trailing one, which is the
+   * always-ready writing area under the entry. Data model unchanged:
    * this is purely a rendering grouping.
    * Returns [{type:'photos', blocks:[...]} | {type:'block', block}].
    */
   function groupBlocks(blocks) {
+    var list = blocks || [];
     var groups = [];
-    (blocks || []).forEach(function (b) {
+    list.forEach(function (b, i) {
+      if (isEmptyTextBlock(b) && i !== list.length - 1) return; // absorbed
       var last = groups[groups.length - 1];
       if (b.type === 'photo' && !b.conflictOf) {
         if (last && last.type === 'photos') last.blocks.push(b);
@@ -223,7 +256,7 @@
 
   function entryHasContent(entry) {
     if (!entry) return false;
-    if (entry.title && entry.title.text.trim()) return true;
+    if (entry.title && !isAutoTitle(entry.title.text, entry.date)) return true;
     return (entry.blocks || []).some(blockHasContent);
   }
 
@@ -238,7 +271,8 @@
       (b.runs || []).forEach(function (r) { if (r.author) authors.add(r.author); });
       if (b.type === 'photo') photoCount++;
     });
-    if (entry.title && entry.title.author && entry.title.text.trim()) {
+    if (entry.title && entry.title.author &&
+        !isAutoTitle(entry.title.text, entry.date)) {
       authors.add(entry.title.author);
     }
     return {
@@ -419,6 +453,8 @@
     emptyIndex: emptyIndex, applyEntryToIndex: applyEntryToIndex,
     mergeIndex: mergeIndex,
     weekdayTitle: weekdayTitle, displayTitle: displayTitle,
+    isAutoTitle: isAutoTitle, storedTitleText: storedTitleText,
+    isEmptyTextBlock: isEmptyTextBlock,
     groupBlocks: groupBlocks, photoGridColumns: photoGridColumns,
   };
 

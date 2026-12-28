@@ -342,6 +342,22 @@ function markDirty() {
   setSyncStatus('pending');
   scheduleSync(2000);        // …and reaches Drive moments later
   renderStreakChip();
+  celebrateStreakIfFirstToday();
+}
+
+/** A little joy: the moment today's entry first exists, the flame pulses. */
+function celebrateStreakIfFirstToday() {
+  const today = L.todayISO();
+  if (state.date !== today || state.celebratedDate === today) return;
+  if (!L.entryHasContent(state.entry)) return;
+  state.celebratedDate = today;
+  const s = streakInfo();
+  toast('🔥 הרצף נשמר להיום — ' + s.current + ' ימים ברצף');
+  if (navigator.vibrate) navigator.vibrate([20, 40, 20]);
+  const chip = $('#streak-chip');
+  chip.classList.remove('celebrate');
+  void chip.offsetWidth; // restart the animation
+  chip.classList.add('celebrate');
 }
 
 function scheduleSync(delay) {
@@ -421,9 +437,13 @@ function setSyncStatus(kind) {
   const el = $('#sync-status');
   const labels = DEMO_MODE
     ? { ok: 'נשמר במכשיר (הדגמה) ✓', pending: 'שומר…', syncing: 'שומר…', offline: 'אופליין' }
-    : { ok: 'נשמר ב־Drive ✓', pending: 'ממתין לסנכרון…', syncing: 'מסנכרן ל־Drive…', offline: 'אופליין — יסונכרן כשתחזור הקליטה' };
+    : { ok: 'נשמר ב־Drive ✓', pending: 'ממתין לסנכרון…', syncing: 'מסנכרן ל־Drive…',
+        offline: 'אופליין — יסונכרן כשתחזור הקליטה',
+        auth: 'צריך להתחבר מחדש ל־Drive — לחצו כאן' };
   el.textContent = labels[kind] || '';
-  el.className = 'sync-status ' + (kind === 'ok' ? 'ok' : kind === 'offline' ? 'offline' : 'pending');
+  el.className = 'sync-status ' + (kind === 'ok' ? 'ok'
+    : kind === 'offline' || kind === 'auth' ? 'offline' : 'pending');
+  el.style.cursor = kind === 'auth' ? 'pointer' : '';
 }
 
 /** Index overlaid with every locally-held entry, so unsynced days count too. */
@@ -460,6 +480,10 @@ async function openDay(date) {
   }
   state.date = date;
   state.entry = LS.get('entry:' + date, null) || L.emptyEntry(date);
+  // Already written today? No celebration for merely reopening it.
+  if (date === L.todayISO() && L.entryHasContent(state.entry)) {
+    state.celebratedDate = date;
+  }
   state.base = LS.get('base:' + date, null);
   state.dirty = LS.get('dirty:' + date, false);
   renderEntry();
@@ -474,6 +498,9 @@ async function openDay(date) {
     const changed = JSON.stringify(stripTransient(merged)) !==
                     JSON.stringify(stripTransient(state.entry));
     state.entry = merged;
+    if (date === L.todayISO() && L.entryHasContent(state.entry)) {
+      state.celebratedDate = date;
+    }
     if (!state.dirty) {
       state.base = JSON.parse(JSON.stringify(stripTransient(remote)));
     }
@@ -495,15 +522,21 @@ function renderEntry() {
   $('#date-badge-dom').textContent = d.getDate();
   $('#date-picker').value = state.date;
   const titleEl = $('#entry-title');
-  if (titleEl.value !== state.entry.title.text) titleEl.value = state.entry.title.text;
-  // Auto-title: with no manual title the Hebrew weekday shows as the
-  // title (styled placeholder, derived at display time — never stored,
-  // so it cannot conflict on sync). Typing replaces it; clearing the
-  // field brings the weekday back.
+  // Auto-title: the Hebrew weekday is written into the field as its real
+  // value, computed from the date — Zak never types it himself. It is
+  // stored as empty/auto (see storedTitleText), so it cannot conflict on
+  // sync; editing replaces it, clearing it brings the weekday back, and
+  // navigating to another date re-computes it for that date.
+  const shownTitle = L.displayTitle(state.entry.title.text, state.date);
+  const titleFocused = document.activeElement === titleEl &&
+    titleEl.dataset.date === state.date;
+  if (!titleFocused && titleEl.value !== shownTitle) titleEl.value = shownTitle;
+  titleEl.dataset.date = state.date;
   titleEl.placeholder = L.weekdayTitle(state.date);
-  titleEl.classList.toggle('auto-title', !state.entry.title.text.trim());
+  titleEl.classList.toggle('auto-title',
+    L.isAutoTitle(state.entry.title.text, state.date));
   titleEl.style.color = state.showColors && state.entry.title.author &&
-      state.entry.title.text.trim()
+      !L.isAutoTitle(state.entry.title.text, state.date)
     ? CONFIG.AUTHORS[state.entry.title.author].color : '';
   document.body.classList.toggle('show-colors', state.showColors);
   $('#toggle-colors').setAttribute('aria-pressed', String(state.showColors));
@@ -511,20 +544,28 @@ function renderEntry() {
   renderBlocks();
 }
 
+/** Escape text interpolated into HTML strings (defence in depth:
+ *  user content itself is always rendered via textContent). */
+function escHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
 /** Round initial-letter avatar in the author's colour. */
 function authorAvatar(id, cls) {
   const a = CONFIG.AUTHORS[id];
-  if (!a) return '';
-  return `<span class="avatar ${cls || ''}" style="background:${a.color}" ` +
-    `title="${a.name}">${a.name[0]}</span>`;
+  if (!a) return ''; // unknown author id from data: render nothing
+  return `<span class="avatar author-${id} ${cls || ''}" ` +
+    `title="${escHtml(a.name)}">${escHtml(a.name[0])}</span>`;
 }
 
 function renderLegend() {
   const html = Object.entries(CONFIG.AUTHORS).map(([id, a]) =>
-    `<span class="legend-author">${authorAvatar(id)}${a.name}</span>`).join('');
+    `<span class="legend-author">${authorAvatar(id)}${escHtml(a.name)}</span>`).join('');
   $('#author-legend').innerHTML = html;
   $('#calendar-legend').innerHTML = html +
-    '<span><span class="dot" style="background:#7cc4e8"></span>יום מוקפא ❄</span>';
+    '<span><span class="dot dot-freeze"></span>יום מוקפא ❄</span>';
 }
 
 function blockElement(block) {
@@ -549,6 +590,7 @@ function blockElement(block) {
     const div = document.createElement('div');
     div.className = 'block-text';
     div.contentEditable = 'true';
+    div.tabIndex = -1; // programmatically focusable (caret restore, tap-to-write)
     div.dir = 'auto';
     div.dataset.placeholder = 'כתבו כאן…';
     div.setAttribute('role', 'textbox');
@@ -556,6 +598,9 @@ function blockElement(block) {
     fillRuns(div, block.runs);
     wrap.appendChild(div);
   }
+
+  // The empty writing area stays clean: no author/delete row under it.
+  if (L.isEmptyTextBlock(block)) return wrap;
 
   const meta = document.createElement('div');
   meta.className = 'block-meta';
@@ -584,28 +629,69 @@ function fillRuns(div, runs) {
   div.textContent = '';
   (runs || []).forEach((run) => {
     const span = document.createElement('span');
-    span.className = 'run run-' + run.author;
+    span.className = 'run' + (CONFIG.AUTHORS[run.author]
+      ? ' run-' + run.author : '');
     span.textContent = run.text;
     div.appendChild(span);
   });
 }
 
+/**
+ * Continuous writing: the entry always ends with a ready writing area.
+ * An empty day (or one ending in photos) gets an empty text block in
+ * memory — no button to press, just tap and type. It is not marked
+ * dirty by itself; it only reaches Drive once something real is written
+ * (and an empty block never counts for the streak or the index).
+ */
+function ensureWritingBlock() {
+  const blocks = state.entry.blocks;
+  const last = blocks[blocks.length - 1];
+  if (last && last.type === 'text' && !last.conflictOf) return last;
+  const block = {
+    id: uid(), type: 'text', author: state.author, lastEditor: state.author,
+    createdAt: now(), updatedAt: now(), runs: [],
+  };
+  blocks.push(block);
+  return block;
+}
+
+/** Gentle rotating prompt for an empty day (deterministic per date). */
+const DAILY_PROMPTS = [
+  'כתבו כאן מה היה היום…',
+  'מה הרגע הקטן של היום שתרצו לזכור?',
+  'משהו שהצחיק אתכם היום?',
+  'איך היה היום, במשפט אחד?',
+  'מה הילדים עשו היום?',
+  'רגע אחד של שקט היום?',
+  'מה היה טעים היום?',
+  'משהו קטן שאתם מודים עליו היום?',
+];
+function dailyPrompt(iso) {
+  let h = 0;
+  for (const c of iso) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return DAILY_PROMPTS[h % DAILY_PROMPTS.length];
+}
+
 function renderBlocks() {
+  ensureWritingBlock();
   const container = $('#blocks');
   container.textContent = '';
-  if (!state.entry.blocks.length) {
-    const empty = document.createElement('div');
-    empty.className = 'entry-empty';
-    empty.innerHTML = '<div class="entry-empty-icon">✎</div>' +
-      '<p>היום הזה עוד ריק.<br>כתבו משהו קטן, או הוסיפו תמונה — הרצף יודה לכם.</p>';
-    container.appendChild(empty);
-    return;
-  }
-  // Consecutive photos collapse into one Waffle-style grid.
+  // Photos collapse into one Waffle-style grid; empty paragraphs between
+  // them are absorbed (see groupBlocks), the trailing writing area stays.
   L.groupBlocks(state.entry.blocks).forEach((group) => {
     if (group.type === 'photos') container.appendChild(photoGroupElement(group.blocks));
     else container.appendChild(blockElement(group.block));
   });
+  // Placeholder only on the trailing empty writing area, not on every
+  // empty paragraph.
+  const texts = container.querySelectorAll('.block-text');
+  texts.forEach((el) => el.removeAttribute('data-placeholder'));
+  const lastText = texts[texts.length - 1];
+  if (lastText && !lastText.textContent.trim()) {
+    lastText.dataset.placeholder = L.entryHasContent(state.entry)
+      ? 'המשיכו לכתוב…'
+      : dailyPrompt(state.date);
+  }
 }
 
 /** One grid cell for a photo block. `siblings` = the day's photo run. */
@@ -689,7 +775,8 @@ async function showLightboxPhoto() {
   const author = CONFIG.AUTHORS[block.author];
   const chip = $('#lb-author');
   chip.innerHTML = author
-    ? authorAvatar(block.author) + '<span>הועלה על ידי ' + author.name + '</span>' : '';
+    ? authorAvatar(block.author) +
+      '<span>הועלה על ידי ' + escHtml(author.name) + '</span>' : '';
   $('#lb-prev').hidden = lightbox.photos.length < 2;
   $('#lb-next').hidden = lightbox.photos.length < 2;
   // Preload neighbours so swiping feels instant.
@@ -742,6 +829,17 @@ function wireLightbox() {
 /** Re-render after a merge without losing the caret mid-sentence. */
 function renderEntryPreservingCaret() {
   const active = document.activeElement;
+  if (active && active.id === 'entry-title') {
+    const { selectionStart, selectionEnd, value } = active;
+    renderEntry(); // titleFocused guard keeps the in-progress value
+    active.focus();
+    try { active.setSelectionRange(selectionStart, selectionEnd); } catch {}
+    if (active.value !== value && active.dataset.date === state.date) {
+      active.value = value;
+      try { active.setSelectionRange(selectionStart, selectionEnd); } catch {}
+    }
+    return;
+  }
   const wrap = active && active.closest ? active.closest('.block') : null;
   const blockId = wrap ? wrap.dataset.blockId : null;
   const offset = blockId ? caretOffset(active) : null;
@@ -749,8 +847,20 @@ function renderEntryPreservingCaret() {
   if (blockId) {
     const el = document.querySelector(
       `.block[data-block-id="${CSS.escape(blockId)}"] .block-text`);
-    if (el) { el.focus(); setCaretOffset(el, offset); }
+    if (el) { el.focus(); setCaretOffset(el, offset); return; }
+    // The block being edited vanished in the merge: land in the writing
+    // area instead of dropping focus (and the keyboard) entirely.
+    focusWritingArea();
   }
+}
+
+/** Focus the trailing writing area, caret at the end. */
+function focusWritingArea() {
+  const texts = document.querySelectorAll('#blocks .block-text');
+  const el = texts[texts.length - 1];
+  if (!el) return;
+  el.focus();
+  setCaretOffset(el, el.textContent.length);
 }
 
 function caretOffset(el) {
@@ -792,18 +902,23 @@ function touchBlock(block) {
   state.entry.updatedAt = now();
 }
 
-function deleteBlock(id) {
-  const block = findBlock(id);
-  if (!block) return;
-  const what = block.type === 'photo' ? 'התמונה' : 'הפסקה';
-  if (!confirm(`למחוק את ${what}?`)) return;
+/** Remove a block + tombstone it so the deletion syncs. No confirm. */
+function removeBlockLocal(id) {
   state.entry.blocks = state.entry.blocks.filter((b) => b.id !== id);
   state.entry.deletedBlocks = (state.entry.deletedBlocks || [])
     .filter((t) => t.id !== id)
     .concat([{ id, deletedAt: now() }]);
   state.entry.updatedAt = now();
+}
+
+function deleteBlock(id) {
+  const block = findBlock(id);
+  if (!block) return;
+  const what = block.type === 'photo' ? 'התמונה' : 'הפסקה';
+  if (!confirm(`למחוק את ${what}?`)) return;
+  removeBlockLocal(id);
   markDirty();
-  renderBlocks();
+  renderEntryPreservingCaret();
 }
 
 function addTextBlock(afterId, runs) {
@@ -839,16 +954,63 @@ function wireEditor() {
     touchBlock(block);
     markDirty();
     // Refresh author colours after a short pause, preserving the caret.
+    // Never while a range is selected or an IME composition is running —
+    // replacing the DOM then would eat the selection/composition.
     clearTimeout(colorTimer);
     colorTimer = setTimeout(() => {
+      const sel = window.getSelection();
       if (document.activeElement === div) {
+        if (!sel.isCollapsed || div.dataset.composing) return;
         const offset = caretOffset(div);
         fillRuns(div, block.runs);
         setCaretOffset(div, offset);
-      } else {
+      } else if (div.isConnected) {
         fillRuns(div, block.runs);
       }
     }, 900);
+  });
+
+  container.addEventListener('compositionstart', (e) => {
+    const div = e.target.closest('.block-text');
+    if (div) div.dataset.composing = '1';
+  });
+  container.addEventListener('compositionend', (e) => {
+    const div = e.target.closest('.block-text');
+    if (div) delete div.dataset.composing;
+  });
+
+  // Paste as plain text (no foreign formatting/colours sneaking in);
+  // the input handler then attributes it to the current author.
+  container.addEventListener('paste', (e) => {
+    const div = e.target.closest('.block-text');
+    if (!div) return;
+    e.preventDefault();
+    const text = (e.clipboardData || window.clipboardData).getData('text');
+    if (!text) return;
+    const sel = window.getSelection();
+    if (!sel.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    range.deleteContents();
+    const node = document.createTextNode(text);
+    range.insertNode(node);
+    range.setStartAfter(node);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    div.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  // Remember where writing last happened (photo insertion anchor).
+  container.addEventListener('focusin', (e) => {
+    const wrap = e.target.closest ? e.target.closest('.block') : null;
+    if (wrap) state.lastFocusedBlockId = wrap.dataset.blockId;
+  });
+
+  // Tap anywhere in the entry area (below the text, on margins) and just
+  // write — no hunting for a paragraph button.
+  container.addEventListener('click', (e) => {
+    if (e.target.closest('button, input, a, .block-text, .photo-cell')) return;
+    focusWritingArea();
   });
 
   container.addEventListener('keydown', (e) => {
@@ -856,7 +1018,9 @@ function wireEditor() {
     if (!div) return;
     const block = findBlock(div.closest('.block').dataset.blockId);
     if (!block) return;
+    const sel = window.getSelection();
     if (e.key === 'Enter' && !e.shiftKey) {
+      // Seamless new paragraph; caret follows. Shift+Enter = line break.
       e.preventDefault();
       const offset = caretOffset(div);
       const text = L.runsToText(block.runs);
@@ -864,37 +1028,80 @@ function wireEditor() {
       block.runs = L.sliceRuns(block.runs, 0, offset);
       touchBlock(block);
       addTextBlock(block.id, afterRuns);
-    } else if (e.key === 'Backspace' && caretOffset(div) === 0 &&
-               L.runsToText(block.runs).length === 0) {
-      e.preventDefault();
+    } else if (e.key === 'Backspace' && sel.isCollapsed &&
+               caretOffset(div) === 0) {
+      // Backspace at the start merges into the previous paragraph,
+      // authorship of both parts preserved, caret at the seam.
       const idx = state.entry.blocks.findIndex((b) => b.id === block.id);
-      const prev = state.entry.blocks[idx - 1];
-      state.entry.blocks = state.entry.blocks.filter((b) => b.id !== block.id);
-      state.entry.deletedBlocks = (state.entry.deletedBlocks || [])
-        .concat([{ id: block.id, deletedAt: now() }]);
-      state.entry.updatedAt = now();
+      // Nearest previous block that isn't an absorbed empty paragraph.
+      const prev = state.entry.blocks.slice(0, idx).reverse()
+        .find((b) => !L.isEmptyTextBlock(b));
+      if (!prev || prev.type !== 'text' || prev.conflictOf) {
+        // Start of the entry, or right after photos: never let Backspace
+        // eat a photo or mangle the DOM — just stay put.
+        e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      const seam = L.runsToText(prev.runs).length;
+      prev.runs = L.normalizeRuns((prev.runs || []).concat(block.runs || []));
+      touchBlock(prev);
+      removeBlockLocal(block.id);
       markDirty();
       renderBlocks();
-      if (prev && prev.type === 'text') {
-        const el = document.querySelector(
-          `.block[data-block-id="${CSS.escape(prev.id)}"] .block-text`);
-        if (el) { el.focus(); setCaretOffset(el, L.runsToText(prev.runs).length); }
-      }
+      const el = document.querySelector(
+        `.block[data-block-id="${CSS.escape(prev.id)}"] .block-text`);
+      if (el) { el.focus(); setCaretOffset(el, seam); }
+    } else if (e.key === 'Delete' && sel.isCollapsed &&
+               caretOffset(div) === L.runsToText(block.runs).length) {
+      // Forward-delete at the end pulls the next paragraph up.
+      const idx = state.entry.blocks.findIndex((b) => b.id === block.id);
+      const next = state.entry.blocks[idx + 1];
+      if (!next || next.type !== 'text' || next.conflictOf) return;
+      e.preventDefault();
+      const seam = L.runsToText(block.runs).length;
+      block.runs = L.normalizeRuns((block.runs || []).concat(next.runs || []));
+      touchBlock(block);
+      removeBlockLocal(next.id);
+      markDirty();
+      renderBlocks();
+      const el = document.querySelector(
+        `.block[data-block-id="${CSS.escape(block.id)}"] .block-text`);
+      if (el) { el.focus(); setCaretOffset(el, seam); }
     }
   });
 
-  $('#entry-title').addEventListener('input', (e) => {
-    state.entry.title = { text: e.target.value, author: state.author, updatedAt: now() };
+  const titleEl = $('#entry-title');
+  // The weekday is already written there by itself. Focusing an
+  // auto-title selects it, so typing simply replaces it with a manual
+  // title; leaving it untouched keeps it automatic.
+  titleEl.addEventListener('focus', () => {
+    if (L.isAutoTitle(state.entry.title.text, state.date)) titleEl.select();
+  });
+  titleEl.addEventListener('input', (e) => {
+    const stored = L.storedTitleText(e.target.value, state.date);
+    state.entry.title = stored
+      ? { text: stored, author: state.author, updatedAt: now() }
+      : { text: '', author: null, updatedAt: now() }; // back to auto
     state.entry.updatedAt = now();
-    e.target.style.color = state.showColors && e.target.value.trim()
+    e.target.style.color = state.showColors && stored
       ? CONFIG.AUTHORS[state.author].color : '';
-    e.target.classList.toggle('auto-title', !e.target.value.trim());
+    e.target.classList.toggle('auto-title', !stored);
     markDirty();
   });
-
-  $('#add-paragraph').addEventListener('click', () => {
-    const last = state.entry.blocks[state.entry.blocks.length - 1];
-    addTextBlock(last ? last.id : null);
+  titleEl.addEventListener('blur', (e) => {
+    // Cleared completely? The weekday writes itself back.
+    if (!e.target.value.trim()) {
+      e.target.value = L.weekdayTitle(state.date);
+      e.target.classList.add('auto-title');
+      e.target.style.color = '';
+    }
+  });
+  titleEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      focusWritingArea(); // title done -> straight into writing
+    }
   });
 
   $('#add-photo').addEventListener('click', () => $('#photo-input').click());
@@ -930,10 +1137,18 @@ async function addPhotos(files) {
     uploading: true, progress: 0, localPreview: URL.createObjectURL(file),
     _file: file,
   }));
-  state.entry.blocks.push(...blocks);
+  // Insert together, before the trailing empty writing area, so the
+  // batch lands as one grid with writing continuing underneath it.
+  const entryBlocks = state.entry.blocks;
+  const lastBlock = entryBlocks[entryBlocks.length - 1];
+  if (lastBlock && L.isEmptyTextBlock(lastBlock)) {
+    entryBlocks.splice(entryBlocks.length - 1, 0, ...blocks);
+  } else {
+    entryBlocks.push(...blocks);
+  }
   state.entry.updatedAt = now();
   saveLocalEntry();
-  renderBlocks();
+  renderEntryPreservingCaret();
   let added = 0;
   for (const block of blocks) {
     const file = block._file;
@@ -949,19 +1164,22 @@ async function addPhotos(files) {
       block.name = name;
       delete block.uploading;
       delete block.progress;
+      if (block.localPreview) URL.revokeObjectURL(block.localPreview);
       delete block.localPreview;
       touchBlock(block);
       added++;
     } catch (err) {
       console.warn('photo upload failed', err);
+      if (block.localPreview) URL.revokeObjectURL(block.localPreview);
       state.entry.blocks = state.entry.blocks.filter((b) => b.id !== block.id);
     }
     saveLocalEntry();
-    renderBlocks();
+    renderEntryPreservingCaret();
   }
   if (added) {
     markDirty();
     toast(added === 1 ? 'התמונה נוספה ✓' : added + ' תמונות נוספו ✓');
+    if (navigator.vibrate) navigator.vibrate(15);
   }
   if (added < files.length) toast('חלק מהתמונות לא עלו — נסו שוב כשיש קליטה');
 }
@@ -1089,7 +1307,7 @@ function renderCalendar() {
     if (summary) {
       inner += '<span class="cal-dots">' + (summary.authors || []).map((id) =>
         CONFIG.AUTHORS[id]
-          ? `<span class="dot" style="background:${CONFIG.AUTHORS[id].color}"></span>` : ''
+          ? `<span class="dot dot-${id}"></span>` : ''
       ).join('') + '</span>';
     } else if (freezes.has(iso)) {
       inner += '<span class="cal-freeze">❄</span>';
@@ -1183,10 +1401,11 @@ function showView(name) {
 
 function renderAuthorChip() {
   const a = CONFIG.AUTHORS[state.author];
-  $('#author-chip').innerHTML = authorAvatar(state.author) + `<span>${a.name}</span>`;
+  $('#author-chip').innerHTML = authorAvatar(state.author) +
+    `<span>${escHtml(a.name)}</span>`;
   $('#author-chip').title = DEMO_MODE
     ? 'מצב הדגמה: לחיצה מחליפה כותב, כדי לראות את הצבעים'
-    : 'הכותב הנוכחי (לפי חשבון ה־Google)';
+    : 'הכותב הנוכחי (לפי חשבון ה־Google). לחיצה: התנתקות מהמכשיר';
 }
 
 let toastTimer = null;
@@ -1217,7 +1436,16 @@ function wireChrome() {
       LS.set('author', state.author);
       renderAuthorChip();
       toast('עכשיו כותב: ' + CONFIG.AUTHORS[state.author].name);
+    } else if (confirm('להתנתק מהיומן במכשיר הזה? הטקסט שכבר סונכרן נשאר ב־Drive.')) {
+      signOut();
     }
+  });
+  // Desktop convenience: Ctrl+Shift+←/→ moves between days
+  // (left = forward, like turning a Hebrew page).
+  document.addEventListener('keydown', (e) => {
+    if (!e.ctrlKey || !e.shiftKey || $('#view-entry').hidden) return;
+    if (e.key === 'ArrowLeft') { e.preventDefault(); openDay(L.addDays(state.date, 1)); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); openDay(L.addDays(state.date, -1)); }
   });
   window.addEventListener('online', () => { if (state.dirty) scheduleSync(0); });
   window.addEventListener('offline', () => setSyncStatus('offline'));
@@ -1240,52 +1468,114 @@ function shiftMonth(delta) {
 
 let tokenClient = null;
 function initAuth() {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    const deadline = now() + 15000;
     const tryInit = () => {
-      if (!window.google || !google.accounts || !google.accounts.oauth2) {
-        setTimeout(tryInit, 200);
+      if (window.google && google.accounts && google.accounts.oauth2) {
+        if (!tokenClient) {
+          tokenClient = google.accounts.oauth2.initTokenClient({
+            client_id: CONFIG.CLIENT_ID,
+            scope: 'https://www.googleapis.com/auth/drive ' +
+                   'https://www.googleapis.com/auth/userinfo.email',
+            callback: () => {}, // replaced per-request below
+          });
+        }
+        resolve();
         return;
       }
-      tokenClient = google.accounts.oauth2.initTokenClient({
-        client_id: CONFIG.CLIENT_ID,
-        scope: 'https://www.googleapis.com/auth/drive ' +
-               'https://www.googleapis.com/auth/userinfo.email',
-        callback: () => {}, // replaced per-request below
-      });
-      resolve();
+      if (now() > deadline) {
+        reject(new Error('Google sign-in library did not load'));
+        return;
+      }
+      setTimeout(tryInit, 200);
     };
     tryInit();
   });
 }
 
-function requestToken(prompt) {
-  return new Promise((resolve, reject) => {
-    tokenClient.callback = (resp) => {
-      if (resp && resp.access_token) resolve(resp.access_token);
-      else reject(new Error('OAuth failed: ' + JSON.stringify(resp)));
-    };
-    tokenClient.error_callback = reject;
-    tokenClient.requestAccessToken({ prompt });
+/**
+ * Token persistence: the access token + expiry survive reloads in
+ * localStorage, so reopening the journal does not force a fresh sign-in.
+ * (It is a short-lived, Drive-scoped token for Zak's own app on his own
+ * device; local-first storage already trusts this device with the text.)
+ */
+function saveToken(resp, email) {
+  const prev = LS.get('auth', {});
+  LS.set('auth', {
+    token: resp.access_token,
+    expiresAt: now() + ((resp.expires_in || 3600) * 1000) - 60000,
+    email: email || prev.email || null,
   });
 }
 
-async function signIn() {
-  const btn = $('#signin-btn');
-  btn.disabled = true;
-  btn.textContent = 'מתחבר…';
-  try {
+function storedToken() {
+  const auth = LS.get('auth', null);
+  return auth && auth.token && auth.expiresAt > now() ? auth : null;
+}
+
+let tokenRequest = null; // single-flight: never stack OAuth popups
+function requestToken(prompt) {
+  if (tokenRequest) return tokenRequest;
+  tokenRequest = (async () => {
     await initAuth();
-    const token = await requestToken(LS.get('signedIn', false) ? '' : 'consent');
-    state.store.accessToken = token;
-    state.store.onAuthExpired = () => requestToken('');
-    // Map the Google account to an author by email.
-    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-      headers: { Authorization: 'Bearer ' + token },
+    const resp = await new Promise((resolve, reject) => {
+      tokenClient.callback = (r) => {
+        if (r && r.access_token) resolve(r);
+        else reject(new Error('OAuth failed: ' + JSON.stringify(r)));
+      };
+      tokenClient.error_callback = reject;
+      tokenClient.requestAccessToken({ prompt });
     });
-    const info = await res.json();
+    saveToken(resp);
+    return resp.access_token;
+  })();
+  tokenRequest.finally(() => { tokenRequest = null; }).catch(() => {});
+  return tokenRequest;
+}
+
+let renewalTimer = null;
+function scheduleTokenRenewal() {
+  clearTimeout(renewalTimer);
+  const auth = LS.get('auth', null);
+  if (!auth || !auth.expiresAt) return;
+  // Renew quietly a few minutes before expiry; failure is not fatal —
+  // writing keeps working locally and sync retries (see onAuthExpired).
+  const delay = Math.max(5000, auth.expiresAt - now() - 5 * 60000);
+  renewalTimer = setTimeout(() => {
+    requestToken('')
+      .then((token) => {
+        state.store.accessToken = token;
+        state.authNeeded = false;
+        scheduleTokenRenewal();
+        if (state.dirty) scheduleSync(0);
+      })
+      .catch((err) => {
+        console.warn('silent token renewal failed', err);
+        state.authNeeded = true;
+        setSyncStatus('auth');
+      });
+  }, delay);
+}
+
+/** Map the Google account to an author by email (best-effort). */
+async function resolveAuthor(token, knownEmail) {
+  let email = knownEmail || null;
+  if (!email) {
+    try {
+      const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: 'Bearer ' + token },
+      });
+      email = (await res.json()).email || null;
+    } catch (err) {
+      console.warn('userinfo failed; keeping previous author', err);
+    }
+  }
+  if (email) {
+    const auth = LS.get('auth', {});
+    LS.set('auth', { ...auth, email });
     const match = Object.entries(CONFIG.AUTHORS)
-      .find(([, a]) => a.email && info.email &&
-        a.email.toLowerCase() === info.email.toLowerCase());
+      .find(([, a]) => a.email &&
+        a.email.toLowerCase() === email.toLowerCase());
     if (match) {
       state.author = match[0];
       state.authorUnmapped = false;
@@ -1293,13 +1583,60 @@ async function signIn() {
       state.authorUnmapped = true; // solo phase: keep chosen author, allow switch
     }
     LS.set('author', state.author);
+  }
+}
+
+function applyToken(token) {
+  state.store.accessToken = token;
+  state.authNeeded = false;
+  state.store.onAuthExpired = async () => {
+    // 401 from Drive: one silent renewal attempt, then give up loudly
+    // enough that sync backs off and the header offers reconnect.
+    try {
+      const fresh = await requestToken('');
+      state.store.accessToken = fresh;
+      scheduleTokenRenewal();
+      return fresh;
+    } catch (err) {
+      state.authNeeded = true;
+      setSyncStatus('auth');
+      throw err;
+    }
+  };
+  scheduleTokenRenewal();
+}
+
+/** Sign out on this device: forget the token, revoke it with Google. */
+function signOut() {
+  const auth = LS.get('auth', null);
+  LS.del('auth');
+  LS.del('signedIn');
+  clearTimeout(renewalTimer);
+  if (auth && auth.token && window.google && google.accounts.oauth2.revoke) {
+    google.accounts.oauth2.revoke(auth.token, () => {});
+  }
+  location.reload();
+}
+
+/** Interactive sign-in (button tap / reconnect). Toast only on failure here. */
+async function signIn() {
+  const btn = $('#signin-btn');
+  btn.disabled = true;
+  btn.textContent = 'מתחבר…';
+  try {
+    const token = await requestToken(LS.get('signedIn', false) ? '' : 'consent');
+    applyToken(token);
+    await resolveAuthor(token);
     LS.set('signedIn', true);
     await startApp();
+    if (state.dirty) scheduleSync(0);
+    setSyncStatus(state.dirty ? 'pending' : 'ok');
   } catch (err) {
     console.warn('sign-in failed', err);
+    toast('ההתחברות נכשלה. נסו שוב.');
+  } finally {
     btn.disabled = false;
     btn.textContent = 'התחבר עם Google';
-    toast('ההתחברות נכשלה. נסו שוב.');
   }
 }
 
@@ -1340,17 +1677,55 @@ async function startApp() {
   if (state.dirty || state.indexDirty) scheduleSync(500);
 }
 
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').catch((e) =>
-      console.warn('service worker registration failed', e));
+    // Fresh code on refresh: check for a new worker, and when one takes
+    // over an already-controlled page, reload once to run it. (Writing
+    // is in localStorage, so a reload can never lose text.)
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloading) return;
+      reloading = true;
+      location.reload();
+    });
+    navigator.serviceWorker.register('sw.js')
+      .then((reg) => reg.update())
+      .catch((e) => console.warn('service worker registration failed', e));
   }
+  $('#sync-status').addEventListener('click', () => {
+    if (state.authNeeded && !DEMO_MODE) signIn();
+  });
   if (DEMO_MODE) {
     startApp();
-  } else {
-    $('#signin').hidden = false;
-    $('#signin-btn').addEventListener('click', signIn);
-    // Returning users: try a silent token first, fall back to the button.
-    if (LS.get('signedIn', false)) signIn();
+    return;
   }
+  $('#signin-btn').addEventListener('click', signIn);
+
+  // 1) A still-valid stored token: straight into the journal, no
+  //    sign-in screen at all.
+  const auth = storedToken();
+  if (auth) {
+    applyToken(auth.token);
+    await resolveAuthor(auth.token, auth.email);
+    LS.set('signedIn', true);
+    startApp();
+    return;
+  }
+  // 2) Returning user with an expired token: one quiet renewal attempt.
+  //    If it needs interaction, show the sign-in screen calmly — no
+  //    failure toast for something the user never asked to do.
+  if (LS.get('signedIn', false)) {
+    try {
+      const token = await requestToken('');
+      applyToken(token);
+      await resolveAuthor(token, (LS.get('auth', {}) || {}).email);
+      startApp();
+      return;
+    } catch (err) {
+      console.warn('silent sign-in not possible; showing sign-in', err);
+    }
+  }
+  // 3) First visit (or renewal needs a tap): sign-in screen, no toast.
+  $('#signin').hidden = false;
 });

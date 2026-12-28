@@ -382,3 +382,59 @@ body.lb-open { overflow: hidden; }
 .action-btn:active, .chip:active, .icon-btn:active { transform: scale(0.97); }
 .cal-day.has-entry { background: rgba(245, 166, 35, 0.13); }
 .streak-card { border-radius: 22px; }
+
+/* ---------- continuous writing + auto-title (2026-12-28 feedback) ---------- */
+/* The weekday title is real text written by the app, not a hint. */
+#entry-title.auto-title { color: var(--text); }
+#entry-title { cursor: text; }
+
+/* Tap anywhere in the entry area and write. */
+#blocks { min-height: 36vh; cursor: text; }
+#blocks .photo-cell { cursor: zoom-in; }
+
+/* Paragraphs flow like one document; author/delete row only on the
+   paragraph being touched, so writing feels continuous. */
+.block { margin-bottom: 4px; }
+.block-meta { opacity: 0; transition: opacity 0.15s ease; }
+.block:focus-within .block-meta,
+.block:hover .block-meta,
+.block.conflict .block-meta { opacity: 1; }
+@media (hover: none) {
+  .block-meta { opacity: 0.55; }
+  .block:focus-within .block-meta { opacity: 1; }
+}
+.block-text { font-size: 17.5px; }
+
+/* Photo button: present but quiet — writing is the main act. */
+.editor-actions { margin-top: 10px; }
+#add-photo {
+  flex: none; padding: 8px 20px; font-size: 15px; color: var(--muted);
+  background: transparent; border: 1px dashed var(--border);
+}
+#add-photo:active { color: var(--accent); border-color: var(--accent); }
+
+/* author colours as classes (CSP: no inline style attributes) */
+.avatar.author-zak, .dot-zak { background: var(--zak); }
+.avatar.author-yifat, .dot-yifat { background: var(--yifat); }
+.dot-freeze { background: #7cc4e8; }
+
+/* ---------- delight: micro-interactions ---------- */
+.tab, .chip, .icon-btn, .action-btn, .feed-item, .cal-day {
+  transition: background 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+}
+@media (hover: hover) {
+  .feed-item:hover { border-color: rgba(245, 166, 35, 0.4); }
+  .photo-cell:hover img { transform: scale(1.03); }
+  .cal-day:hover { background: var(--surface-2); }
+}
+@keyframes flame-celebrate {
+  0% { transform: scale(1); }
+  35% { transform: scale(1.28) rotate(-4deg); }
+  65% { transform: scale(1.12) rotate(3deg); }
+  100% { transform: scale(1); }
+}
+#streak-chip.celebrate { animation: flame-celebrate 0.7s ease; }
+#toast { transition: opacity 0.2s ease; }
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
