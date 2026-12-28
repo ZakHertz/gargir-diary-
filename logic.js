@@ -96,7 +96,7 @@
   }
 
   /**
-   * Group consecutive photo blocks so they render as one Waffle-style
+   * Group consecutive photo/video blocks so they render as one Waffle-style
    * grid. Real text (and conflict copies) break a run; EMPTY text blocks
    * do not — an empty paragraph sitting between photos (very common:
    * Enter, then add photos one by one) is absorbed into the grid instead
@@ -112,7 +112,7 @@
     list.forEach(function (b, i) {
       if (isEmptyTextBlock(b) && i !== list.length - 1) return; // absorbed
       var last = groups[groups.length - 1];
-      if (b.type === 'photo' && !b.conflictOf) {
+      if ((b.type === 'photo' || b.type === 'video') && !b.conflictOf) {
         if (last && last.type === 'photos') last.blocks.push(b);
         else groups.push({ type: 'photos', blocks: [b] });
       } else {
@@ -252,7 +252,8 @@
 
   function blockHasContent(b) {
     if (!b) return false;
-    if (b.type === 'photo' || b.type === 'audio') return !!b.fileId;
+    if (b.type === 'photo' || b.type === 'audio' || b.type === 'video')
+      return !!b.fileId;
     return runsToText(b.runs).trim().length > 0;
   }
 
@@ -266,13 +267,22 @@
   function indexSummary(entry) {
     if (!entryHasContent(entry)) return null;
     var authors = new Set();
-    var photoCount = 0, audioCount = 0, cover = null;
+    var photoCount = 0, audioCount = 0, videoCount = 0, cover = null;
+    var coverVideoPoster = null;
     (entry.blocks || []).forEach(function (b) {
       if (!blockHasContent(b)) return;
       if (b.author) authors.add(b.author);
       (b.runs || []).forEach(function (r) { if (r.author) authors.add(r.author); });
       if (b.type === 'photo') { photoCount++; if (!cover) cover = b.fileId; }
       if (b.type === 'audio') audioCount++;
+      if (b.type === 'video') {
+        videoCount++;
+        // Calendar/feed cover fallback: a video's poster stands in
+        // when the day has no photo at all.
+        if (!coverVideoPoster && b.posterFileId) {
+          coverVideoPoster = b.posterFileId;
+        }
+      }
     });
     if (entry.title && entry.title.author &&
         !isAutoTitle(entry.title.text, entry.date)) {
@@ -288,7 +298,9 @@
       authors: Array.from(authors).sort(),
       photoCount: photoCount,
       audioCount: audioCount,
-      cover: cover, // first photo fileId, for calendar thumbnails
+      videoCount: videoCount,
+      // First photo fileId, else first video poster — calendar thumbs.
+      cover: cover || coverVideoPoster,
       reactions: reactions,
       readBy: Object.keys(sanitizeReadBy(entry.readBy)).sort(),
       updatedAt: entry.updatedAt || 0,
@@ -301,6 +313,8 @@
       type: b.type, runs: b.runs || null,
       fileId: b.fileId || null, name: b.name || null,
       duration: b.duration || null, mimeType: b.mimeType || null,
+      posterFileId: b.posterFileId || null,
+      posterName: b.posterName || null,
     });
   }
 
@@ -523,6 +537,7 @@
     });
     copy.blocks.forEach(function (b) {
       delete b.localPreview; delete b.progress; delete b._file;
+      delete b.localPosterPreview;
     });
     copy.deletedBlocks = (copy.deletedBlocks || []).slice().sort(
       function (x, y) { return x.id < y.id ? -1 : x.id > y.id ? 1 : 0; });
@@ -1039,10 +1054,11 @@
       var b = e.blocks[i];
       if (!b || typeof b !== 'object' || typeof b.id !== 'string' ||
           (b.type !== 'text' && b.type !== 'photo' &&
-           b.type !== 'audio')) return null;
+           b.type !== 'audio' && b.type !== 'video')) return null;
       if (b.uploading) continue; // placeholders never travel
       var copy = JSON.parse(JSON.stringify(b));
       delete copy.localPreview; delete copy.progress; delete copy._file;
+      delete copy.localPosterPreview;
       delete copy.uploading;
       blocks.push(copy);
     }
@@ -1815,8 +1831,10 @@
       authors: summary.authors,
       photoCount: summary.photoCount,
       audioCount: summary.audioCount,
+      videoCount: summary.videoCount || 0,
       hasPhotos: summary.photoCount > 0,
       hasVoice: summary.audioCount > 0,
+      hasVideo: (summary.videoCount || 0) > 0,
       reactions: summary.reactions,
       cover: summary.cover,
       updatedAt: summary.updatedAt,
@@ -1848,8 +1866,10 @@
           : [],
         photoCount: Number(d.photoCount) || 0,
         audioCount: Number(d.audioCount) || 0,
+        videoCount: Number(d.videoCount) || 0,
         hasPhotos: !!d.hasPhotos || Number(d.photoCount) > 0,
         hasVoice: !!d.hasVoice || Number(d.audioCount) > 0,
+        hasVideo: !!d.hasVideo || Number(d.videoCount) > 0,
         reactions: (d.reactions && typeof d.reactions === 'object')
           ? d.reactions : {},
         cover: typeof d.cover === 'string' ? d.cover : null,
@@ -2033,6 +2053,10 @@
     eat(/ (עמ הקלטות|הקלטות|הקלטה|קוליות) /, function () {
       parsed.filters.hasVoice = true;
       parsed.reasons.push('עם הקלטות 🎙');
+    });
+    eat(/ (עמ סרטונימ|סרטונימ|סרטונ|וידאו|עמ וידאו) /, function () {
+      parsed.filters.hasVideo = true;
+      parsed.reasons.push('עם סרטונים 🎬');
     });
     eat(/ (עמ לייקימ|לייקימ|תגובות|עמ לב) /, function () {
       parsed.filters.hasReactions = true;
@@ -2338,8 +2362,10 @@
         authors: (doc && doc.authors) || sum.authors || [],
         photoCount: (doc && doc.photoCount) || sum.photoCount || 0,
         audioCount: (doc && doc.audioCount) || sum.audioCount || 0,
+        videoCount: (doc && doc.videoCount) || sum.videoCount || 0,
         hasPhotos: doc ? doc.hasPhotos : (sum.photoCount || 0) > 0,
         hasVoice: doc ? doc.hasVoice : (sum.audioCount || 0) > 0,
+        hasVideo: doc ? !!doc.hasVideo : (sum.videoCount || 0) > 0,
         reactions: (doc && doc.reactions) || sum.reactions || {},
         cover: (doc && doc.cover) || sum.cover || null,
         updatedAt: (doc && doc.updatedAt) || sum.updatedAt || 0,
@@ -2425,6 +2451,7 @@
       if (f.author && doc.authors.indexOf(f.author) === -1) return false;
       if (f.hasPhotos && !doc.hasPhotos) return false;
       if (f.hasVoice && !doc.hasVoice) return false;
+      if (f.hasVideo && !doc.hasVideo) return false;
       if (f.hasReactions &&
           !Object.keys(doc.reactions || {}).length) return false;
       if (f.anniversary && !anniversaryInfo(doc.date)) return false;
@@ -3127,25 +3154,21 @@
       }).then(function (items) {
         var photos = items.filter(function (i) { return i.type === 'PHOTO'; });
         var videos = items.length - photos.length;
-        if (!photos.length) {
+        if (!items.length) {
           clearPending();
           return deleteSessionQuietly(p.sessionId, tokenRef, interactive)
             .then(function () {
-              if (deps.toast) {
-                deps.toast(videos
-                  ? 'נבחרו רק סרטונים — עדיין לא נתמך'
-                  : 'לא נבחרו תמונות');
-              }
-              return { imported: 0, videos: videos, failures: 0 };
+              if (deps.toast) deps.toast('לא נבחרו תמונות');
+              return { imported: 0, videos: 0, failures: 0 };
             });
         }
         if (deps.toast) {
-          deps.toast('מוריד ' + photos.length + ' תמונות מ־Google Photos…');
+          deps.toast('מוריד ' + items.length + ' פריטים מ־Google Photos…');
         }
         var files = [];
         var failures = [];
         var chain = Promise.resolve();
-        photos.forEach(function (item) {
+        items.forEach(function (item) {
           chain = chain.then(function () {
             return downloadOne(item, tokenRef, interactive)
               .then(function (file) { files.push(file); })
@@ -3173,11 +3196,9 @@
                 if (deps.logError) deps.logError(info, failures[0]);
                 if (deps.onError) deps.onError(info, failures[0]);
                 if (deps.toast) {
-                  deps.toast('נוספו ' + files.length + ' תמונות, אבל ' +
+                  deps.toast('נוספו ' + files.length + ' פריטים, אבל ' +
                     failures.length + ' נכשלו (' + (info.code || info.kind) + ')');
                 }
-              } else if (videos && deps.toast) {
-                deps.toast('דולגו ' + videos + ' סרטונים (עדיין לא נתמך)');
               }
               return {
                 imported: files.length, videos: videos,

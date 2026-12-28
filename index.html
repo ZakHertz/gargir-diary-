@@ -94,10 +94,10 @@
     </div>
 
     <div class="editor-actions">
-      <button id="add-photo" class="action-btn">🖼 הוספת תמונות</button>
+      <button id="add-photo" class="action-btn">🖼 הוספת תמונות וסרטונים</button>
       <button id="google-photos" class="action-btn">Google Photos</button>
       <button id="voice-note" class="action-btn" hidden>🎙 הקלטה</button>
-      <input type="file" id="photo-input" accept="image/*" multiple hidden>
+      <input type="file" id="photo-input" accept="image/*,video/*" multiple hidden>
     </div>
     <p class="hint center">פשוט כותבים — אין כפתור שמירה. כל הקלדה נשמרת מיד במכשיר ומסונכרנת ל־Drive ברקע.</p>
   </section>
@@ -119,6 +119,7 @@
       <button class="search-chip" data-q="שבתות">🕯 שבתות</button>
       <button class="search-chip" data-q="חגיגות ט׳">❤️ חגיגות ט׳</button>
       <button class="search-chip" data-q="עם תמונות">🖼 עם תמונות</button>
+      <button class="search-chip" data-q="עם סרטונים">🎬 עם סרטונים</button>
       <button class="search-chip" data-q="ימי הולדת">🎂 ימי הולדת</button>
     </div>
     <div class="search-meta">
@@ -222,16 +223,17 @@
 <div id="toast" hidden></div>
 <div id="confetti" hidden aria-hidden="true"></div>
 
-<!-- Full-screen photo viewer -->
-<div id="lightbox" hidden role="dialog" aria-label="תצוגת תמונה">
+<!-- Full-screen photo/video viewer -->
+<div id="lightbox" hidden role="dialog" aria-label="תצוגת תמונה או סרטון">
   <button id="lb-close" class="lb-btn lb-close" aria-label="סגירה">✕</button>
   <div id="lb-counter" class="lb-counter"></div>
   <img id="lb-img" alt="">
+  <video id="lb-video" controls playsinline preload="metadata" hidden></video>
   <button id="lb-prev" class="lb-btn lb-prev" aria-label="התמונה הקודמת">›</button>
   <button id="lb-next" class="lb-btn lb-next" aria-label="התמונה הבאה">‹</button>
   <div class="lb-footer">
     <span id="lb-author" class="lb-author"></span>
-    <button id="lb-delete" class="lb-delete">מחק תמונה</button>
+    <button id="lb-delete" class="lb-delete">מחק</button>
   </div>
 </div>
 

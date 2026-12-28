@@ -189,7 +189,7 @@ function downscaleToDataUrl(file, maxDim, quality) {
 function stripTransient(entry) {
   const copy = JSON.parse(JSON.stringify(entry));
   copy.blocks = copy.blocks.filter((b) => !b.uploading);
-  copy.blocks.forEach((b) => delete b._file);
+  copy.blocks.forEach((b) => { delete b._file; delete b.localPosterPreview; });
   return copy;
 }
 
@@ -1798,7 +1798,8 @@ function renderLegend() {
 
 function blockElement(block) {
   const wrap = document.createElement('div');
-  wrap.className = 'block' + (block.type === 'photo' ? ' block-photo' : '') +
+  wrap.className = 'block' +
+    (block.type === 'photo' || block.type === 'video' ? ' block-photo' : '') +
     (block.conflictOf ? ' conflict' : '');
   wrap.dataset.blockId = block.id;
 
@@ -1810,10 +1811,10 @@ function blockElement(block) {
     wrap.appendChild(note);
   }
 
-  if (block.type === 'photo') {
-    // Photos normally render inside a grid (see photoGroupElement);
-    // blockElement is only reached for a lone/conflict photo.
-    wrap.appendChild(photoCell(block, [block]));
+  if (block.type === 'photo' || block.type === 'video') {
+    // Media normally renders inside a grid (see photoGroupElement);
+    // blockElement is only reached for a lone/conflict item.
+    wrap.appendChild(mediaCell(block, [block]));
   } else if (block.type === 'audio') {
     wrap.appendChild(audioElement(block));
   } else {
@@ -1847,10 +1848,11 @@ function blockElement(block) {
   const del = document.createElement('button');
   del.className = 'block-delete';
   del.textContent = 'מחק';
-  del.title = block.type === 'audio' ? 'מחיקת ההקלטה' : 'מחיקת הפסקה';
+  del.title = block.type === 'audio' ? 'מחיקת ההקלטה'
+    : block.type === 'video' ? 'מחיקת הסרטון' : 'מחיקת הפסקה';
   del.addEventListener('click', () => deleteBlock(block.id));
   meta.append(span);
-  if (block.type !== 'photo') meta.appendChild(del);
+  if (block.type !== 'photo' && block.type !== 'video') meta.appendChild(del);
   wrap.appendChild(meta);
   return wrap;
 }
@@ -1936,6 +1938,7 @@ function blockSignature(block) {
   return JSON.stringify({
     t: block.type, r: block.runs || null, f: block.fileId || null,
     n: block.name || null, d: block.duration || null,
+    pf: block.posterFileId || null,
     a: block.author, e: block.lastEditor,
     c: block.conflictOf || null, u: !!block.uploading,
   });
@@ -1992,27 +1995,50 @@ function renderBlocks() {
   }
 }
 
-/** One grid cell for a photo block. `siblings` = the day's photo run. */
-function photoCell(block, siblings) {
+/** One grid cell for a photo/video block. `siblings` = the day's media run.
+ *  Videos show their poster (converted Waffle videos carry one; uploads
+ *  capture a first frame) with a play overlay — the video file itself
+ *  is only downloaded when tapped, never for the grid. */
+function mediaCell(block, siblings) {
+  const isVideo = block.type === 'video';
   const cell = document.createElement('button');
   cell.type = 'button';
-  cell.className = 'photo-cell';
+  cell.className = 'photo-cell' + (isVideo ? ' video-cell' : '');
   cell.dataset.blockId = block.id;
-  cell.setAttribute('aria-label', block.name || 'תמונה');
+  cell.setAttribute('aria-label',
+    (isVideo ? 'סרטון: ' : '') + (block.name || (isVideo ? 'סרטון' : 'תמונה')));
   const img = document.createElement('img');
-  img.alt = block.name || 'תמונה';
+  img.alt = block.name || (isVideo ? 'סרטון' : 'תמונה');
   img.loading = 'lazy';
   cell.appendChild(img);
   if (block.uploading) {
-    if (block.localPreview) img.src = block.localPreview;
+    const preview = block.localPosterPreview || block.localPreview;
+    if (preview && !isVideo) img.src = preview;
+    else if (block.localPosterPreview) img.src = block.localPosterPreview;
     const p = document.createElement('span');
     p.className = 'photo-progress';
-    p.textContent = 'מעלה… ' + (block.progress || 0) + '%';
+    p.textContent = (isVideo ? 'מעלה סרטון… ' : 'מעלה… ') +
+      (block.progress || 0) + '%';
     cell.appendChild(p);
-  } else if (block.fileId) {
-    state.store.photoSrc(block)
+  } else if (isVideo ? block.posterFileId : block.fileId) {
+    state.store.photoSrc({ fileId: isVideo ? block.posterFileId : block.fileId })
       .then((src) => { if (src) img.src = src; })
       .catch(() => { cell.classList.add('photo-broken'); img.alt = 'לא ניתן לטעון כרגע'; });
+  } else if (isVideo) {
+    cell.classList.add('video-no-poster');
+  }
+  if (isVideo && !block.uploading) {
+    const play = document.createElement('span');
+    play.className = 'video-play';
+    play.textContent = '▶';
+    play.setAttribute('aria-hidden', 'true');
+    cell.appendChild(play);
+    if (block.duration) {
+      const dur = document.createElement('span');
+      dur.className = 'video-duration';
+      dur.textContent = L.formatAudioDuration(block.duration);
+      cell.appendChild(dur);
+    }
   }
   const author = CONFIG.AUTHORS[block.author];
   if (author) {
@@ -2029,13 +2055,14 @@ function photoCell(block, siblings) {
   });
   return cell;
 }
+const photoCell = mediaCell;
 
 /** Waffle-style rounded photo grid for a run of consecutive photos. */
 function photoGroupElement(photos) {
   const wrap = document.createElement('div');
   wrap.className = 'block photo-group cols-' + L.photoGridColumns(photos.length) +
     (photos.length === 1 ? ' single' : '');
-  photos.forEach((b) => wrap.appendChild(photoCell(b, photos)));
+  photos.forEach((b) => wrap.appendChild(mediaCell(b, photos)));
   return wrap;
 }
 
@@ -2053,21 +2080,54 @@ async function openLightbox(photos, index) {
   await showLightboxPhoto();
 }
 
+function stopLightboxVideo() {
+  const v = $('#lb-video');
+  if (!v) return;
+  try { v.pause(); } catch (e) { /* already stopped */ }
+  v.removeAttribute('src');
+  v.removeAttribute('poster');
+  v.hidden = true;
+  if (v.load) v.load();
+}
+
 function closeLightbox() {
   $('#lightbox').hidden = true;
   document.body.classList.remove('lb-open');
   $('#lb-img').removeAttribute('src');
+  stopLightboxVideo();
 }
 
 async function showLightboxPhoto() {
   const block = lightbox.photos[lightbox.index];
   if (!block) return;
   const img = $('#lb-img');
-  img.alt = block.name || 'תמונה';
+  const video = $('#lb-video');
+  const isVideo = block.type === 'video';
+  stopLightboxVideo();
+  img.hidden = isVideo;
+  img.alt = block.name || (isVideo ? 'סרטון' : 'תמונה');
   img.removeAttribute('src');
-  try {
-    img.src = block.localPreview || await state.store.photoSrc(block);
-  } catch { img.alt = 'לא ניתן לטעון את התמונה כרגע'; }
+  $('#lb-delete').textContent = isVideo ? 'מחק סרטון' : 'מחק תמונה';
+  if (isVideo) {
+    video.hidden = false;
+    if (block.posterFileId) {
+      state.store.photoSrc({ fileId: block.posterFileId })
+        .then((src) => { if (src && !video.hidden) video.poster = src; })
+        .catch(() => {});
+    } else if (block.localPosterPreview) {
+      video.poster = block.localPosterPreview;
+    }
+    try {
+      // Authenticated blob download, same lane as photos. The whole
+      // file lands as a blob URL — Drive has no range streaming here,
+      // so very large videos take a moment before they can play.
+      video.src = block.localPreview || await state.store.mediaSrc(block);
+    } catch { toast('לא ניתן לטעון את הסרטון כרגע'); }
+  } else {
+    try {
+      img.src = block.localPreview || await state.store.photoSrc(block);
+    } catch { img.alt = 'לא ניתן לטעון את התמונה כרגע'; }
+  }
   $('#lb-counter').textContent =
     (lightbox.index + 1) + ' / ' + lightbox.photos.length;
   const author = CONFIG.AUTHORS[block.author];
@@ -2077,10 +2137,13 @@ async function showLightboxPhoto() {
       '<span>הועלה על ידי ' + escHtml(author.name) + '</span>' : '';
   $('#lb-prev').hidden = lightbox.photos.length < 2;
   $('#lb-next').hidden = lightbox.photos.length < 2;
-  // Preload neighbours so swiping feels instant.
+  // Preload neighbours so swiping feels instant — posters/photos only,
+  // never whole video files.
   [lightbox.index - 1, lightbox.index + 1].forEach((i) => {
     const n = lightbox.photos[i];
-    if (n && n.fileId) state.store.photoSrc(n).catch(() => {});
+    if (!n) return;
+    const id = n.type === 'video' ? n.posterFileId : n.fileId;
+    if (id) state.store.photoSrc({ fileId: id }).catch(() => {});
   });
 }
 
@@ -2113,8 +2176,9 @@ function wireLightbox() {
   });
   let touchX = null;
   const lb = $('#lightbox');
-  lb.addEventListener('touchstart', (e) => { touchX = e.touches[0].clientX; },
-    { passive: true });
+  lb.addEventListener('touchstart', (e) => {
+    touchX = e.target.id === 'lb-video' ? null : e.touches[0].clientX;
+  }, { passive: true });
   lb.addEventListener('touchend', (e) => {
     if (touchX === null) return;
     const dx = e.changedTouches[0].clientX - touchX;
@@ -2293,6 +2357,7 @@ function deleteBlock(id) {
   const block = findBlock(id);
   if (!block) return;
   const what = block.type === 'photo' ? 'התמונה'
+    : block.type === 'video' ? 'הסרטון'
     : block.type === 'audio' ? 'ההקלטה' : 'הפסקה';
   if (!confirm(`למחוק את ${what}?`)) return;
   removeBlockLocal(id);
@@ -2517,22 +2582,92 @@ function wireEditor() {
 }
 
 /**
- * Add several photos at once: all placeholders are appended first as
- * consecutive blocks, so they immediately group into one grid; uploads
- * then run one by one (gentler on flaky reception than parallel).
+ * Capture a video's poster (first frame) + duration on-device.
+ * Best-effort: any failure (codec, timeout) resolves {posterFile:null}
+ * and the video still uploads — the grid shows a play tile instead.
+ */
+function captureVideoPoster(file) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    const timer = setTimeout(() => {
+      URL.revokeObjectURL(url);
+      finish({ posterFile: null, duration: null });
+    }, 5000);
+    video.addEventListener('error', () => {
+      clearTimeout(timer); URL.revokeObjectURL(url);
+      finish({ posterFile: null, duration: null });
+    });
+    video.addEventListener('loadedmetadata', () => {
+      const dur = isFinite(video.duration) ? video.duration : null;
+      // A hair past 0: the very first frame is often black.
+      try { video.currentTime = dur ? Math.min(0.15, dur / 2) : 0; }
+      catch (e) { /* seek unsupported: capture whatever shows */ }
+    });
+    video.addEventListener('seeked', () => {
+      clearTimeout(timer);
+      try {
+        const scale = Math.min(1, 720 / Math.max(video.videoWidth, 1));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+        canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+        const duration = isFinite(video.duration)
+          ? Math.round(video.duration) : null;
+        canvas.toBlob((blob) => {
+          URL.revokeObjectURL(url);
+          if (!blob) { finish({ posterFile: null, duration }); return; }
+          const base = (file.name || 'video').replace(/\.[^.]+$/, '');
+          finish({
+            posterFile: new File([blob], base + '-poster.jpg',
+              { type: 'image/jpeg' }),
+            duration,
+          });
+        }, 'image/jpeg', 0.82);
+      } catch (e) {
+        URL.revokeObjectURL(url);
+        finish({ posterFile: null, duration: null });
+      }
+    });
+    video.src = url;
+  });
+}
+
+function isVideoFile(file) {
+  return /^video\//.test(file.type || '') ||
+    /\.(mp4|mov|m4v|webm|3gp)$/i.test(file.name || '');
+}
+
+/**
+ * Add several photos/videos at once: all placeholders are appended
+ * first as consecutive blocks, so they immediately group into one
+ * grid; uploads then run one by one (gentler on flaky reception than
+ * parallel). Videos upload resumably like photos, plus a poster file
+ * captured from the first frame when the device can decode it.
  */
 async function addPhotos(files, targetDate) {
   // Google Photos picks belong to the day the button was tapped on,
   // even if Zak wandered to another day while choosing/downloading.
   if (targetDate && targetDate !== state.date) await openDay(targetDate);
   const batchAt = now();
-  const blocks = files.map((file, i) => ({
-    id: uid(), type: 'photo', author: state.author, lastEditor: state.author,
-    // +i keeps batch order deterministic in the co-editing merge.
-    createdAt: batchAt + i, updatedAt: batchAt + i, fileId: null, name: file.name,
-    uploading: true, progress: 0, localPreview: URL.createObjectURL(file),
-    _file: file,
-  }));
+  const blocks = files.map((file, i) => {
+    const isVideo = isVideoFile(file);
+    return {
+      id: uid(), type: isVideo ? 'video' : 'photo',
+      author: state.author, lastEditor: state.author,
+      // +i keeps batch order deterministic in the co-editing merge.
+      createdAt: batchAt + i, updatedAt: batchAt + i, fileId: null,
+      name: file.name, mimeType: file.type || null,
+      uploading: true, progress: 0,
+      localPreview: isVideo ? null : URL.createObjectURL(file),
+      _file: file,
+    };
+  });
   // Insert together, before the trailing empty writing area, so the
   // batch lands as one grid with writing continuing underneath it.
   const entryBlocks = state.entry.blocks;
@@ -2549,24 +2684,59 @@ async function addPhotos(files, targetDate) {
   for (const block of blocks) {
     const file = block._file;
     delete block._file;
+    const isVideo = block.type === 'video';
+    const setProgress = (pct) => {
+      block.progress = pct;
+      const el = document.querySelector(
+        `.photo-cell[data-block-id="${CSS.escape(block.id)}"] .photo-progress`);
+      if (el) {
+        el.textContent = (isVideo ? 'מעלה סרטון… ' : 'מעלה… ') + pct + '%';
+      }
+    };
     try {
-      const { fileId, name } = await state.store.uploadPhoto(state.date, file, (pct) => {
-        block.progress = pct;
-        const el = document.querySelector(
-          `.photo-cell[data-block-id="${CSS.escape(block.id)}"] .photo-progress`);
-        if (el) el.textContent = 'מעלה… ' + pct + '%';
-      });
+      let posterFile = null;
+      if (isVideo) {
+        const captured = await captureVideoPoster(file);
+        posterFile = captured.posterFile;
+        if (captured.duration) block.duration = captured.duration;
+        if (posterFile) {
+          block.localPosterPreview = URL.createObjectURL(posterFile);
+          renderEntryPreservingCaret();
+        }
+      }
+      const { fileId, name } = await state.store.uploadMedia(
+        state.date, file, (pct) => setProgress(posterFile
+          ? Math.round(pct * 0.9) : pct));
       block.fileId = fileId;
       block.name = name;
+      if (posterFile) {
+        try {
+          const poster = await state.store.uploadMedia(
+            state.date, posterFile,
+            (pct) => setProgress(90 + Math.round(pct * 0.1)));
+          block.posterFileId = poster.fileId;
+          block.posterName = poster.name;
+        } catch (err) {
+          // Poster is a nicety; the video itself is safely up.
+          console.warn('poster upload failed', err);
+        }
+      }
       delete block.uploading;
       delete block.progress;
       if (block.localPreview) URL.revokeObjectURL(block.localPreview);
       delete block.localPreview;
+      if (block.localPosterPreview) {
+        URL.revokeObjectURL(block.localPosterPreview);
+      }
+      delete block.localPosterPreview;
       touchBlock(block);
       added++;
     } catch (err) {
-      console.warn('photo upload failed', err);
+      console.warn('media upload failed', err);
       if (block.localPreview) URL.revokeObjectURL(block.localPreview);
+      if (block.localPosterPreview) {
+        URL.revokeObjectURL(block.localPosterPreview);
+      }
       state.entry.blocks = state.entry.blocks.filter((b) => b.id !== block.id);
     }
     saveLocalEntry();
@@ -2574,12 +2744,11 @@ async function addPhotos(files, targetDate) {
   }
   if (added) {
     markDirty();
-    toast(added === 1 ? 'התמונה נוספה ✓' : added + ' תמונות נוספו ✓');
+    toast(added === 1 ? 'נוסף ✓' : added + ' פריטים נוספו ✓');
     if (navigator.vibrate) navigator.vibrate(15);
   }
-  if (added < files.length) toast('חלק מהתמונות לא עלו — נסו שוב כשיש קליטה');
+  if (added < files.length) toast('חלק מהפריטים לא עלו — נסו שוב כשיש קליטה');
 }
-
 
 /* =====================================================================
  * Delight: memories, reactions, read-by, milestones, voice, Photos
@@ -3004,7 +3173,8 @@ function recordPickerError(info, err) {
 }
 
 function pickerFileFromBlob(blob, item, url, contentType) {
-  let filename = item.filename || 'google-photo.jpg';
+  let filename = item.filename ||
+    (item.type === 'VIDEO' ? 'google-video.mp4' : 'google-photo.jpg');
   const type = contentType || blob.type || item.mimeType || 'image/jpeg';
   // Sized fallback is JPEG even when the original was HEIC.
   if (/image\/jpeg/i.test(type) && /\.(heic|heif)$/i.test(filename)) {
@@ -3228,6 +3398,7 @@ function renderFeed() {
       authorDots(s.authors) +
       `<span>${monthFmt.format(d)}</span>` +
       (s.photoCount ? `<span>🖼 ${s.photoCount}</span>` : '') +
+      (s.videoCount ? `<span>🎬 ${s.videoCount}</span>` : '') +
       (s.audioCount ? `<span>🎙 ${s.audioCount}</span>` : '') +
       Object.entries(s.reactions || {}).map(([id, emoji]) =>
         CONFIG.AUTHORS[id] ? `<span>${emoji}</span>` : '').join('') +
@@ -3289,14 +3460,15 @@ async function hydrateFeedItem(card) {
   feedEntryCache.set(date, entry);
   noteEntryForSearch(entry); // lazy backfill from feed loads
 
-  const photos = (entry.blocks || []).filter((b) => b.type === 'photo' && b.fileId);
+  const photos = (entry.blocks || []).filter(
+    (b) => (b.type === 'photo' || b.type === 'video') && b.fileId);
   if (photos.length) {
     const shown = photos.slice(0, 6);
     const grid = document.createElement('div');
     grid.className = 'photo-group cols-' + L.photoGridColumns(shown.length) +
       (shown.length === 1 ? ' single' : '');
     shown.forEach((b, i) => {
-      const cell = photoCell(b, photos);
+      const cell = mediaCell(b, photos);
       if (i === shown.length - 1 && photos.length > shown.length) {
         const more = document.createElement('span');
         more.className = 'photo-more';
@@ -3400,8 +3572,12 @@ function buildCalendarGrid(grid, monthStr, onPick, selectedDate) {
 /** Cover photo for old index rows written before cover existed. */
 function coverFromLocal(date) {
   const e = feedEntryCache.get(date) || LS.get('entry:' + date, null);
-  const photo = e && (e.blocks || []).find((b) => b.type === 'photo' && b.fileId);
-  return photo ? photo.fileId : null;
+  if (!e) return null;
+  const photo = (e.blocks || []).find((b) => b.type === 'photo' && b.fileId);
+  if (photo) return photo.fileId;
+  const video = (e.blocks || []).find(
+    (b) => b.type === 'video' && b.posterFileId);
+  return video ? video.posterFileId : null;
 }
 
 function renderStreak() {
@@ -3623,7 +3799,8 @@ function fillJumpPreview(el, date, compact) {
   const st = document.createElement('span');
   st.className = 'jump-preview-state ' + (summary ? 'has' : 'none');
   st.textContent = summary
-    ? 'יש רשומה ✓' + (summary.photoCount ? ' · 🖼 ' + summary.photoCount : '')
+    ? 'יש רשומה ✓' + (summary.photoCount ? ' · 🖼 ' + summary.photoCount : '') +
+      (summary.videoCount ? ' · 🎬 ' + summary.videoCount : '')
     : 'אין רשומה ביום הזה';
   main.appendChild(st);
   el.appendChild(main);
