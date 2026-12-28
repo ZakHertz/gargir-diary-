@@ -798,11 +798,11 @@
    *     computer<->computer (signaling section below), Drive remains
    *     the source of truth either way. */
 
-  var POLL_ACTIVE_MS = 700;    // either side typed in the last 30s
+  var POLL_ACTIVE_MS = 400;    // either side typed in the last 30s
   var POLL_IDLE_MS = 2000;     // day open, nobody typing
   var POLL_FALLBACK_MS = 3000; // quota/error backoff floor
-  var UPLOAD_DEBOUNCE_MS = 350;
-  var UPLOAD_CAP_MS = 1200;    // continuous typing: upload at least this often
+  var UPLOAD_DEBOUNCE_MS = 150;
+  var UPLOAD_CAP_MS = 800;    // continuous typing: upload at least this often
   var ACTIVE_WINDOW_MS = 30000;
 
   /**
@@ -831,8 +831,8 @@
   }
 
   /**
-   * Delay before uploading local typing to Drive: 350ms after a pause,
-   * but never more than 1.2s from the first unsynced keystroke.
+   * Delay before uploading local typing to Drive: 150ms after a pause,
+   * but never more than 800ms from the first unsynced keystroke.
    * During quota backoff, uploads also slow down (text is safe locally
    * and on the P2P lane meanwhile).
    */
@@ -845,6 +845,65 @@
     if (!opts.dirtySince) return UPLOAD_DEBOUNCE_MS;
     var cap = opts.dirtySince + UPLOAD_CAP_MS - now;
     return Math.max(0, Math.min(UPLOAD_DEBOUNCE_MS, cap));
+  }
+
+
+  /** Drive discovery query: list a folder's children by parent id.
+   * Deliberately NO name search — Drive's name index lags seconds
+   * behind creation, which stalled signaling/entry discovery; a
+   * parent listing is consistent immediately. Match names locally. */
+  function driveChildrenQuery(parentId) {
+    return "'" + parentId + "' in parents and trashed = false";
+  }
+
+  /** Sync ordering: the entry always goes first; the index (streak/
+   * feed summary) is deferred so it never delays typing reaching the
+   * other device. */
+  function syncPlan(opts) {
+    opts = opts || {};
+    var plan = [];
+    if (opts.dirty) plan.push('entry');
+    if (opts.dirty || opts.indexDirty) plan.push('index-deferred');
+    return plan;
+  }
+
+  function formatDurationMs(ms) {
+    if (ms === null || ms === undefined || !isFinite(ms)) return '—';
+    if (ms < 1000) return Math.round(ms) + 'ms';
+    return (ms / 1000).toFixed(1) + 's';
+  }
+  function formatSyncOk(ms) {
+    return 'נשמר ב־Drive ✓' +
+      (ms === null || ms === undefined ? '' : ' ' + formatDurationMs(ms));
+  }
+  /** One-line diagnostics Zak can read back: mode + timings. */
+  function formatDiagnostics(d) {
+    d = d || {};
+    var mode = d.mode === 'p2p' ? 'ישיר ⚡'
+      : d.mode === 'connecting' ? 'מתחבר ישירות…'
+      : d.mode === 'searching' ? 'מחפש את המכשיר השני…'
+      : 'Drive';
+    return 'סנכרון: ' + mode +
+      ' · בדיקה כל ' + formatDurationMs(d.pollMs) +
+      ' · העלאה ' + formatDurationMs(d.uploadMs) +
+      ' · הורדה ' + formatDurationMs(d.downloadMs);
+  }
+
+  /** Sanitize a remote-caret/typing presence payload (P2P or signal). */
+  function sanitizePresence(p) {
+    if (!p || typeof p !== 'object') return null;
+    var caret = null;
+    if (p.caret && typeof p.caret === 'object') {
+      if (p.caret.title) {
+        caret = { title: true,
+          offset: Math.max(0, Math.min(10000, Number(p.caret.offset) || 0)) };
+      } else if (typeof p.caret.blockId === 'string' &&
+                 p.caret.blockId.length <= 128) {
+        caret = { blockId: p.caret.blockId,
+          offset: Math.max(0, Math.min(100000, Number(p.caret.offset) || 0)) };
+      }
+    }
+    return { caret: caret, typing: !!p.typing, ts: Number(p.ts) || 0 };
   }
 
   /** Drive quota / rate-limit error? (429, or 403 with a quota reason.) */
@@ -918,6 +977,11 @@
       return { type: 'hello', date: msg.date,
                author: typeof msg.author === 'string' ? msg.author : null };
     }
+    if (msg.type === 'caret') {
+      return { type: 'caret', date: msg.date,
+               author: typeof msg.author === 'string' ? msg.author : null,
+               presence: sanitizePresence(msg.presence) };
+    }
     if (msg.type !== 'entry') return null;
     var e = msg.entry;
     if (!e || typeof e !== 'object' || e.date !== openDate) return null;
@@ -985,12 +1049,14 @@
       sessionId: null, candidates: [], addedCandidates: {},
       remoteDescriptionSet: false, started: false,
       pollTimer: null, heartbeatTimer: null, reconnectTimer: null,
+      iceWriteTimer: null, connectingSince: 0, retryAt: 0,
       failures: 0, lastSignalWritten: '',
     };
 
     function setState(state) {
       if (session.state === state) return;
       session.state = state;
+      if (state === 'connecting') session.connectingSince = nowFn();
       if (opts.onState) {
         opts.onState(state, session.peer ? session.peer.author : null);
       }
@@ -1003,6 +1069,7 @@
         sessionId: session.sessionId,
         to: session.peer ? peerKey(session.peer.author, session.peer.deviceId) : null,
         sdp: null, candidates: session.candidates.slice(),
+        presence: opts.getPresence ? sanitizePresence(opts.getPresence()) : null,
       };
       if (extra) Object.keys(extra).forEach(function (k) { obj[k] = extra[k]; });
       return obj;
@@ -1053,14 +1120,17 @@
       // Retry the direct route later (network may change); the Drive
       // fast lane carries typing meanwhile.
       session.failures++;
+      // Retry the direct route every 10s while a peer is present
+      // (network/NAT may clear); Drive lane carries typing meanwhile.
+      session.retryAt = nowFn() + 10000;
       if (session.started && !opts.manualPoll) {
         clearTimeout(session.reconnectTimer);
-        var delay = Math.min(3000 * Math.pow(2, session.failures - 1), 30000);
         session.reconnectTimer = setTimeout(function () {
-          session.peer = null;
+          session.retryAt = 0;
+          if (session.state === 'fallback') setState('waiting');
           writeSignal('present');
           schedulePoll(300);
-        }, delay);
+        }, 10000);
       }
     }
 
@@ -1081,6 +1151,10 @@
           opts.onEntry(msg.entry,
             session.peer ? session.peer.author : msg.author);
         }
+        if (msg.type === 'caret' && opts.onPresence) {
+          opts.onPresence(msg.presence,
+            session.peer ? session.peer.author : msg.author);
+        }
       };
       channel.onclose = function () {
         if (session.started && session.state === 'live') failToFallback();
@@ -1092,16 +1166,34 @@
 
     function wirePc(pc) {
       pc.onicecandidate = function (ev) {
-        if (!ev || !ev.candidate) return;
-        var c = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
-        session.candidates.push(c);
-        // Trickle: publish candidates as they arrive (coalesced writes).
-        var phase = session.state === 'live' ? 'connected'
-          : (isInitiator(self, session.peer || self) ? 'offer' : 'answer');
-        var sdp = pc.localDescription
-          ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
-          : null;
-        writeSignal(phase, { sdp: sdp });
+        var flushNow = !ev || !ev.candidate; // gathering complete
+        if (ev && ev.candidate) {
+          var c = ev.candidate.toJSON ? ev.candidate.toJSON() : {
+            candidate: ev.candidate.candidate,
+            sdpMid: ev.candidate.sdpMid,
+            sdpMLineIndex: ev.candidate.sdpMLineIndex,
+          };
+          session.candidates.push(c);
+        }
+        // Trickle, debounced 300ms: candidates usually arrive in a
+        // burst; one signal write per burst (immediate flush when
+        // gathering completes) beats a Drive write per candidate.
+        var publish = function () {
+          session.iceWriteTimer = null;
+          if (!session.started || session.pc !== pc) return;
+          var phase = session.state === 'live' ? 'connected'
+            : (isInitiator(self, session.peer || self) ? 'offer' : 'answer');
+          var sdp = pc.localDescription
+            ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+            : null;
+          writeSignal(phase, { sdp: sdp });
+        };
+        if (flushNow) {
+          clearTimeout(session.iceWriteTimer);
+          publish();
+        } else if (!session.iceWriteTimer) {
+          session.iceWriteTimer = setTimeout(publish, 300);
+        }
       };
       pc.oniceconnectionstatechange = function () {
         var s = pc.iceConnectionState;
@@ -1213,6 +1305,24 @@
             }
           });
           var peer = pickPeer(signals || []);
+          // Remote caret/typing rides the signal file on the Drive
+          // lane (and the data channel when live).
+          if (opts.onPresence) {
+            opts.onPresence(peer ? sanitizePresence(peer.presence) : null,
+              peer ? peer.author : null);
+          }
+          // Handshake watchdog: connecting >10s without going live
+          // (lost answer, dead NAT route) -> fallback + 10s retry,
+          // instead of sitting in 'connecting' forever.
+          if (session.state === 'connecting' && session.connectingSince &&
+              nowFn() - session.connectingSince > 10000) {
+            failToFallback();
+            return session.state;
+          }
+          if (session.state === 'fallback' && session.retryAt &&
+              nowFn() < session.retryAt) {
+            return session.state;
+          }
           if (!peer) {
             if (session.state !== 'live') {
               if (session.pc) closePeer();
@@ -1278,8 +1388,7 @@
           if (!session.started) return;
           // Fast while handshaking/discovering; slow heartbeat check
           // once live (peer departure is also caught by channel close).
-          schedulePoll(session.state === 'live' ? 10000
-            : session.state === 'fallback' ? 5000 : 700);
+          schedulePoll(session.state === 'live' ? 10000 : 500);
         });
       }, delay);
     }
@@ -1305,7 +1414,7 @@
         session.started = true;
         setState('waiting');
         var p = writeSignal('present').then(function () { return pollOnce(); });
-        schedulePoll(700);
+        schedulePoll(500);
         if (!opts.manualPoll) {
           session.heartbeatTimer = setInterval(function () {
             if (!session.started) return;
@@ -1330,6 +1439,7 @@
         clearTimeout(session.pollTimer);
         clearTimeout(session.reconnectTimer);
         clearInterval(session.heartbeatTimer);
+        clearTimeout(session.iceWriteTimer);
         closePeer();
         session.peer = null;
         session.sessionId = null;
@@ -1342,6 +1452,25 @@
       },
       pollOnce: pollOnce,
       sendEntry: sendEntry,
+      /** Broadcast caret/typing over the direct channel (instant). */
+      sendPresence: function (presence) {
+        return send({ type: 'caret', date: opts.date,
+          author: self.author, presence: sanitizePresence(presence) });
+      },
+      /** Republish our signal file now (caret/typing on Drive lane). */
+      refreshSignal: function () {
+        if (!session.started) return Promise.resolve();
+        var phase = session.state === 'live' ? 'connected'
+          : session.pc
+            ? (isInitiator(self, session.peer || self) ? 'offer' : 'answer')
+            : 'present';
+        var sdp = session.pc && session.pc.localDescription
+          ? { type: session.pc.localDescription.type,
+              sdp: session.pc.localDescription.sdp }
+          : null;
+        session.lastSignalWritten = '';
+        return writeSignal(phase, { sdp: sdp });
+      },
       isLive: function () {
         return session.state === 'live' && !!session.channel &&
           session.channel.readyState === 'open';
@@ -1370,6 +1499,10 @@
     isEmptyTextBlock: isEmptyTextBlock,
     groupBlocks: groupBlocks, photoGridColumns: photoGridColumns,
     pollIntervalMs: pollIntervalMs, uploadDelayMs: uploadDelayMs,
+    driveChildrenQuery: driveChildrenQuery, syncPlan: syncPlan,
+    formatDurationMs: formatDurationMs, formatSyncOk: formatSyncOk,
+    formatDiagnostics: formatDiagnostics,
+    sanitizePresence: sanitizePresence,
     isQuotaError: isQuotaError,
     POLL_ACTIVE_MS: POLL_ACTIVE_MS, POLL_IDLE_MS: POLL_IDLE_MS,
     peerKey: peerKey, signalFileName: signalFileName,

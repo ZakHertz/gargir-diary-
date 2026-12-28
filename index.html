@@ -10,7 +10,7 @@
      have the same day open — directly to the other device over an
      encrypted WebRTC channel (signaling via the Drive folder; public
      STUN only helps find the route, no data passes through it). -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com; connect-src 'self' https://www.googleapis.com https://accounts.google.com stun:; img-src 'self' blob: data:; style-src 'self'; font-src 'self'; frame-src https://accounts.google.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com; connect-src 'self' https://www.googleapis.com https://accounts.google.com; img-src 'self' blob: data:; style-src 'self'; font-src 'self'; frame-src https://accounts.google.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="robots" content="noindex, nofollow">
 <title>היומן של זאק ויפעת</title>
@@ -71,8 +71,11 @@
     </div>
 
     <div id="presence" class="presence" hidden aria-live="polite"></div>
-    <input id="entry-title" type="text" placeholder="" autocomplete="off" aria-label="כותרת הרשומה">
+    <div class="title-wrap">
+      <input id="entry-title" type="text" placeholder="" autocomplete="off" aria-label="כותרת הרשומה">
+    </div>
     <div id="blocks"></div>
+    <div id="remote-caret" class="remote-caret" hidden aria-hidden="true"><span class="remote-caret-flag"></span></div>
 
     <div class="editor-actions">
       <button id="add-photo" class="action-btn">🖼 הוספת תמונות</button>
@@ -116,6 +119,7 @@
       <div id="week-strip" class="week-strip"></div>
       <button id="freeze-btn" class="primary-btn" hidden>הקפא את הרצף ליום אחד</button>
       <p class="hint center">אפשר להקפיא פעם בשבוע, כמו ב־Waffle. יום מוקפא שומר על הרצף גם בלי רשומה.</p>
+      <p id="sync-diagnostics" class="hint center diagnostics" dir="rtl"></p>
     </div>
   </section>
 

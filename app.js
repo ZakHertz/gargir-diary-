@@ -181,8 +181,11 @@ class DriveStore {
     this.photoUrlCache = new Map();
     // fileId + revision per entry/index, so polling is one metadata
     // request and unchanged files are never re-downloaded.
-    this.entryFiles = {}; // date -> {id, revision}
-    this.indexFile = null; // {id, revision}
+    // Persisted across reloads: first poll/sync after boot must not
+    // spend round-trips rediscovering files we already know.
+    this.entryFiles = LS.get('drive:entryFiles', {}); // date -> {id, revision}
+    this.indexFile = LS.get('drive:indexFile', null); // {id, revision}
+    this.signalFiles = LS.get('drive:signalFiles', {});
     this.onAuthExpired = null; // set by auth code; returns Promise<token>
   }
 
@@ -205,16 +208,27 @@ class DriveStore {
     return res;
   }
 
-  async findChild(parentId, name) {
-    const q = encodeURIComponent(
-      `'${parentId}' in parents and name = '${name.replace(/'/g, "\\'")}' and trashed = false`);
+  /** List a folder's children by parent id. No name search anywhere:
+   * Drive's name index lags behind creation (a just-written signal/
+   * entry file can be invisible to name queries for seconds), while a
+   * parent listing is consistent immediately. Match names locally. */
+  async listChildren(parentId) {
+    const q = encodeURIComponent(L.driveChildrenQuery(parentId));
     const res = await this.api(
       'https://www.googleapis.com/drive/v3/files?q=' + q +
       '&fields=files(id,name,mimeType,modifiedTime,md5Checksum,headRevisionId,size)' +
-      '&pageSize=10');
+      '&pageSize=1000');
     const data = await res.json();
-    return data.files && data.files[0] ? data.files[0] : null;
+    return data.files || [];
   }
+  async findChild(parentId, name) {
+    const files = await this.listChildren(parentId);
+    return files.find((f) => f.name === name) || null;
+  }
+  rememberEntryFile(date) {
+    LS.set('drive:entryFiles', this.entryFiles);
+  }
+  rememberIndexFile() { LS.set('drive:indexFile', this.indexFile); }
 
   revisionOf(meta) {
     if (!meta) return null;
@@ -316,6 +330,7 @@ class DriveStore {
       const meta = await this.fileMeta(cached.id);
       if (meta) {
         this.entryFiles[date] = { id: meta.id, revision: this.revisionOf(meta) };
+        this.rememberEntryFile(date);
         return this.entryFiles[date];
       }
       delete this.entryFiles[date];
@@ -325,6 +340,7 @@ class DriveStore {
     const f = await this.findChild(folder, 'entry.json');
     if (!f) return null;
     this.entryFiles[date] = { id: f.id, revision: this.revisionOf(f) };
+    this.rememberEntryFile(date);
     return this.entryFiles[date];
   }
 
@@ -333,6 +349,7 @@ class DriveStore {
       const meta = await this.fileMeta(this.indexFile.id);
       if (meta) {
         this.indexFile = { id: meta.id, revision: this.revisionOf(meta) };
+        this.rememberIndexFile();
         return this.indexFile;
       }
       this.indexFile = null;
@@ -340,6 +357,7 @@ class DriveStore {
     const f = await this.findChild(CONFIG.JOURNAL_FOLDER_ID, 'index.json');
     if (!f) return null;
     this.indexFile = { id: f.id, revision: this.revisionOf(f) };
+    this.rememberIndexFile();
     return this.indexFile;
   }
 
@@ -369,6 +387,7 @@ class DriveStore {
   async saveIndex(index) {
     this.indexFile = await this.uploadJson(
       CONFIG.JOURNAL_FOLDER_ID, 'index.json', index, this.indexFile);
+    this.rememberIndexFile();
   }
   async loadEntry(date, knownRevision) {
     const cached = this.entryFiles[date];
@@ -384,6 +403,7 @@ class DriveStore {
     const folder = await this.dayFolder(entry.date, true);
     this.entryFiles[entry.date] = await this.uploadJson(
       folder, 'entry.json', stripTransient(entry), this.entryFiles[entry.date]);
+    this.rememberEntryFile(entry.date);
   }
 
   /* ---- WebRTC signaling files (presence/ subfolder) ----
@@ -401,26 +421,41 @@ class DriveStore {
     return found.id;
   }
   async listSignals() {
-    const folder = await this.signalFolder(false);
+    let folder = await this.signalFolder(false);
     if (!folder) return [];
-    const q = encodeURIComponent(`'${folder}' in parents and trashed = false`);
-    const res = await this.api(
-      'https://www.googleapis.com/drive/v3/files?q=' + q +
-      '&fields=files(id,name,modifiedTime)&pageSize=20');
-    const data = await res.json();
-    const out = [];
-    for (const f of (data.files || [])) {
-      if (!f.name.startsWith('signal-')) continue;
-      try { out.push({ name: f.name, data: await this.downloadJson(f.id) }); }
-      catch (e) { /* half-written/foreign file: ignore */ }
+    let files;
+    try {
+      files = await this.listChildren(folder);
+    } catch (err) {
+      // Cached presence folder id went stale (trashed/recreated):
+      // forget it and rediscover once instead of failing forever.
+      if (!String(err.message).includes('404')) throw err;
+      delete this.folderCache.presence;
+      LS.set('drive:folders', this.folderCache);
+      folder = await this.signalFolder(false);
+      if (!folder) return [];
+      files = await this.listChildren(folder);
     }
-    return out;
+    const signals = files.filter((f) => f.name.startsWith('signal-'));
+    // Cache ids so our own signal writes PATCH directly, never a
+    // name search; download peers in parallel, not one by one.
+    signals.forEach((f) => {
+      if (!this.signalFiles[f.name] || !this.signalFiles[f.name].id) {
+        this.signalFiles[f.name] = { id: f.id, revision: this.revisionOf(f) };
+      }
+    });
+    LS.set('drive:signalFiles', this.signalFiles);
+    const out = await Promise.all(signals.map(async (f) => {
+      try { return { name: f.name, data: await this.downloadJson(f.id) }; }
+      catch (e) { return null; } // half-written/foreign file: ignore
+    }));
+    return out.filter(Boolean);
   }
   async writeSignal(name, obj) {
     const folder = await this.signalFolder(true);
-    this.signalFiles = this.signalFiles || {};
     this.signalFiles[name] = await this.uploadJson(
       folder, name, obj, this.signalFiles[name]);
+    LS.set('drive:signalFiles', this.signalFiles);
   }
   async deleteSignal(name) {
     const folder = await this.signalFolder(false);
@@ -435,7 +470,8 @@ class DriveStore {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trashed: true }),
     });
-    if (this.signalFiles) delete this.signalFiles[name];
+    delete this.signalFiles[name];
+    LS.set('drive:signalFiles', this.signalFiles);
   }
 
   /** Resumable upload — originals, chunked, survives flaky reception. */
@@ -528,6 +564,18 @@ const state = {
   p2pLive: false,
   p2pPeerAuthor: null,
   p2pSendTimer: null,
+  connState: DEMO_MODE ? 'drive' : 'searching', // searching|connecting|p2p|drive
+  indexSyncTimer: null,
+  // Diagnostics Zak can read back (mode + round-trip timings).
+  diag: { uploadMs: null, downloadMs: null, lastSyncMs: null },
+  // Remote caret + typing indicator.
+  localCaret: null,
+  remoteCaret: null,       // {author, caret, at}
+  typingAuthor: null,
+  typingUntil: 0,
+  presenceActivity: null,  // last remote edit {author, updatedAt}
+  presenceBroadcastTimer: null,
+  lastPresenceBroadcastAt: 0,
 };
 
 function saveLocalEntry() {
@@ -544,6 +592,7 @@ function markDirty() {
   saveLocalEntry();          // keystroke is safe on-device right now
   setSyncStatus('pending');
   p2pSendSoon();             // …appears on the other device at once (P2P)
+  broadcastPresenceSoon();   // caret + "מקליד/ה…" on the other device
   scheduleSyncSoon();        // …and reaches Drive within ~a second
   acceleratePoll();          // …while we watch Drive closely for theirs
   renderStreakChip();
@@ -629,7 +678,9 @@ async function syncDay(date) {
     const changedByMerge = !L.entriesEqual(merged, local);
     const needsUpload = !L.entriesEqual(merged, remote);
     if (needsUpload) {
+      const upStart = performance.now();
       await state.store.saveEntry(merged);
+      state.diag.uploadMs = performance.now() - upStart;
       state.entryRevisions[date] = state.store.cachedEntryRevision(date);
     }
     const newBase = JSON.parse(JSON.stringify(stripTransient(merged)));
@@ -662,9 +713,34 @@ async function syncDay(date) {
       state.base = newBase;
       if (activity) showPresence(activity);
     }
-    // Index: merge remote index (freezes, other days) with ours, apply
-    // day, upload only if that changes what Drive has. Download only
-    // when its revision moved (typing syncs are frequent now).
+    // Index is DEFERRED (~5s, syncIndex below): the entry upload is
+    // what the other device waits for, and it must never queue behind
+    // an index download+upload round-trip. Apply locally now so
+    // streak/feed are right on this device; upload shortly after.
+    state.index = L.applyEntryToIndex(state.index, merged);
+    state.indexDirty = true;
+    LS.set('index', state.index);
+    scheduleIndexSync(5000);
+    return { changed: stillOpen && changedByMerge, prevEntry };
+  } finally {
+    syncingDays.delete(date);
+  }
+}
+
+let indexSyncing = false;
+function scheduleIndexSync(delay) {
+  clearTimeout(state.indexSyncTimer);
+  state.indexSyncTimer = setTimeout(() => {
+    syncIndex().catch((e) => console.warn('index sync failed', e));
+  }, delay === undefined ? 5000 : delay);
+}
+/** Deferred index sync: merge remote (freezes, other days), upload
+ *  only if changed. Runs ~5s after entry syncs, never blocking them. */
+async function syncIndex() {
+  if (indexSyncing || !state.indexDirty) return;
+  if (!navigator.onLine && !DEMO_MODE) { scheduleIndexSync(15000); return; }
+  indexSyncing = true;
+  try {
     const iRev = await state.store.indexRevision();
     let remoteIndex;
     if (iRev && iRev === state.indexRevision && state.remoteIndexCache) {
@@ -674,8 +750,7 @@ async function syncDay(date) {
       state.remoteIndexCache = remoteIndex;
     }
     state.indexRevision = state.store.cachedIndexRevision();
-    const mergedIndex = L.applyEntryToIndex(
-      L.mergeIndex(state.index, remoteIndex), merged);
+    const mergedIndex = L.mergeIndex(state.index, remoteIndex);
     state.index = mergedIndex;
     if (JSON.stringify(mergedIndex) !== JSON.stringify(remoteIndex)) {
       await state.store.saveIndex(mergedIndex);
@@ -684,20 +759,27 @@ async function syncDay(date) {
     }
     state.indexDirty = false;
     LS.set('index', state.index);
-    return { changed: stillOpen && changedByMerge, prevEntry };
+    renderStreakChip();
+  } catch (err) {
+    notePossibleQuotaError(err);
+    scheduleIndexSync(15000); // entry lane unaffected; retry later
   } finally {
-    syncingDays.delete(date);
+    indexSyncing = false;
   }
 }
 
 async function syncNow() {
   if (state.syncing) { state.syncQueued = true; return; }
-  if (!state.dirty && !state.indexDirty) { setSyncStatus('ok'); return; }
+  const plan = L.syncPlan({ dirty: state.dirty, indexDirty: state.indexDirty });
+  if (!plan.length) { setSyncStatus('ok'); return; }
   if (!navigator.onLine && !DEMO_MODE) { setSyncStatus('offline'); scheduleSync(15000); return; }
+  if (!state.dirty) { scheduleIndexSync(0); return; } // index-only change
   state.syncing = true;
   setSyncStatus('syncing');
+  const syncStart = performance.now();
   try {
     const { changed, prevEntry } = await syncDay(state.date);
+    state.diag.lastSyncMs = performance.now() - syncStart;
     state.retryDelay = 2000;
     setSyncStatus(state.dirty ? 'pending' : 'ok');
     if (changed) renderEntryPreservingCaret(prevEntry);
@@ -715,7 +797,7 @@ async function syncNow() {
     state.syncing = false;
     if (state.syncQueued) {
       state.syncQueued = false;
-      if (state.dirty || state.indexDirty) scheduleSync(150);
+      if (state.dirty) scheduleSync(100);
     }
   }
 }
@@ -724,7 +806,7 @@ async function syncNow() {
 
 const INDEX_POLL_MS = 15000; // index (streak/feed) poll cadence
 // Open-day entry poll cadence is adaptive (logic.js pollIntervalMs):
-// 700ms while either side typed in the last 30s, 2s idle, >=3s with
+// 400ms while either side typed in the last 30s, 2s idle, >=3s with
 // backoff on quota/errors, relaxed while the P2P lane is live.
 
 /**
@@ -762,60 +844,225 @@ function applyRemoteEntry(remote, revision) {
   if (changed) renderEntryPreservingCaret(prevEntry);
   if (activity) {
     state.lastRemoteEditAt = now();
+    noteRemoteTyping(activity.author);
     showPresence(activity);
   }
   renderStreakChip();
-  if (needsUpload) scheduleSync(150);
+  if (needsUpload) scheduleSync(100);
   if (changed) p2pSendSoon(); // relay the merge to the other device
   else if (!state.syncing) setSyncStatus('ok');
   return changed;
 }
 
 const AUTHOR_VERB = { zak: 'כותב', yifat: 'כותבת' };
+const AUTHOR_TYPING = { zak: 'מקליד', yifat: 'מקלידה' };
 
-/** Persistent pill while the direct channel is live. */
-function showP2PLivePill() {
-  const el = $('#presence');
-  if (!el || !state.p2pLive) return;
-  const author = CONFIG.AUTHORS[state.p2pPeerAuthor];
-  el.innerHTML = author ? authorAvatar(state.p2pPeerAuthor, 'small') : '';
-  const span = document.createElement('span');
-  span.textContent = 'מחובר ישירות ⚡';
-  el.appendChild(span);
-  el.hidden = false;
-  el.classList.remove('fading');
-  el.classList.add('p2p-live');
+/** Other side is typing right now (explicit flag / fresh remote edit). */
+function noteRemoteTyping(author) {
+  if (!author || !CONFIG.AUTHORS[author]) return;
+  state.typingAuthor = author;
+  state.typingUntil = now() + 4000;
+  renderPresencePill();
+  clearTimeout(state.typingTimer);
+  state.typingTimer = setTimeout(renderPresencePill, 4100);
 }
 
-/** Gentle "יפעת כותבת עכשיו…" line; fades by itself (back to the
- *  direct-connection pill when the P2P lane is live). */
-function showPresence(activity) {
-  state.presenceUntil = now() + 30000;
+/**
+ * One pill, clear priority: "יפעת מקלידה…" while she types, then the
+ * connection state (מחפש…/מתחבר…/מחובר ישירות ⚡/מסונכרן דרך Drive),
+ * then a fading "נערך לפני רגע" note.
+ */
+function renderPresencePill() {
   const el = $('#presence');
-  const author = CONFIG.AUTHORS[activity.author];
-  if (!el || !author) return;
-  const ageMs = now() - (activity.updatedAt || 0);
-  el.innerHTML = authorAvatar(activity.author, 'small');
-  const span = document.createElement('span');
-  if (ageMs < 20000) {
-    span.textContent = author.name + ' ' +
-      (AUTHOR_VERB[activity.author] || 'כותב/ת') + ' עכשיו…';
-  } else if (ageMs < 120000) {
-    span.textContent = 'נערך לפני רגע על ידי ' + author.name;
-  } else {
-    span.textContent = 'נערך לפני ' + Math.round(ageMs / 60000) +
-      ' דקות על ידי ' + author.name;
+  if (!el) return;
+  let authorId = null, text = null, live = false;
+  if (state.typingAuthor && now() < state.typingUntil) {
+    authorId = state.typingAuthor;
+    text = CONFIG.AUTHORS[authorId].name + ' ' +
+      (AUTHOR_TYPING[authorId] || 'מקליד/ה') + '…';
+  } else if (state.connState === 'p2p') {
+    authorId = state.p2pPeerAuthor; text = 'מחובר ישירות ⚡'; live = true;
+  } else if (state.connState === 'connecting') {
+    authorId = state.p2pPeerAuthor; text = 'מתחבר ישירות…';
+  } else if (state.connState === 'searching') {
+    text = 'מחפש את המכשיר השני…';
+  } else if (state.connState === 'drive') {
+    text = 'מסונכרן דרך Drive';
+  } else if (state.presenceActivity) {
+    const a = state.presenceActivity;
+    authorId = a.author;
+    const ageMs = now() - (a.updatedAt || 0);
+    text = ageMs < 120000
+      ? 'נערך לפני רגע על ידי ' + CONFIG.AUTHORS[a.author].name
+      : 'נערך לפני ' + Math.round(ageMs / 60000) + ' דקות על ידי ' +
+        CONFIG.AUTHORS[a.author].name;
   }
+  if (!text) { el.hidden = true; return; }
+  el.innerHTML = authorId ? authorAvatar(authorId, 'small') : '';
+  const span = document.createElement('span');
+  span.textContent = text;
   el.appendChild(span);
   el.hidden = false;
   el.classList.remove('fading');
-  el.classList.remove('p2p-live');
-  clearTimeout(state.presenceTimer);
-  state.presenceTimer = setTimeout(() => {
-    if (state.p2pLive) { showP2PLivePill(); return; }
-    el.classList.add('fading');
-    state.presenceTimer = setTimeout(() => { el.hidden = true; }, 600);
-  }, 6000);
+  el.classList.toggle('p2p-live', live);
+  renderDiagnostics();
+}
+
+function showP2PLivePill() { renderPresencePill(); }
+
+/** Remote edit arrived: remember it, pill shows typing/edited state. */
+function showPresence(activity) {
+  state.presenceUntil = now() + 30000;
+  if (activity && CONFIG.AUTHORS[activity.author]) {
+    state.presenceActivity = activity;
+  }
+  renderPresencePill();
+}
+
+/** Diagnostics line (streak view): mode + timings Zak can read back. */
+function renderDiagnostics() {
+  const el = $('#sync-diagnostics');
+  if (!el) return;
+  el.textContent = L.formatDiagnostics({
+    mode: state.connState,
+    pollMs: pollDelay(),
+    uploadMs: state.diag.uploadMs,
+    downloadMs: state.diag.downloadMs,
+  });
+}
+
+/* ---------------- remote caret ---------------- */
+
+/** Where is my caret right now? {blockId, offset} or {title, offset}. */
+function currentLocalCaret() {
+  const active = document.activeElement;
+  if (active && active.id === 'entry-title') {
+    return { title: true, offset: active.selectionStart || 0 };
+  }
+  const wrap = active && active.closest ? active.closest('.block') : null;
+  if (wrap && active.classList.contains('block-text')) {
+    return { blockId: wrap.dataset.blockId, offset: caretOffset(active) };
+  }
+  return state.localCaret;
+}
+
+function localPresence() {
+  return {
+    caret: currentLocalCaret(),
+    typing: now() - state.lastLocalEditAt < 4000,
+    ts: now(),
+  };
+}
+
+/**
+ * Broadcast caret+typing: instantly over P2P (throttled 150ms), and
+ * via the signal file on the Drive lane (throttled ~800ms — a Drive
+ * write per keystroke would be quota abuse; poll cadence covers it).
+ */
+function broadcastPresenceSoon() {
+  if (!state.p2p || DEMO_MODE) return;
+  const wait = state.p2p.isLive() ? 150 : 800;
+  const since = now() - state.lastPresenceBroadcastAt;
+  clearTimeout(state.presenceBroadcastTimer);
+  state.presenceBroadcastTimer = setTimeout(() => {
+    if (!state.p2p) return;
+    state.lastPresenceBroadcastAt = now();
+    const presence = localPresence();
+    state.localCaret = presence.caret;
+    if (state.p2p.isLive()) state.p2p.sendPresence(presence);
+    else state.p2p.refreshSignal().catch(() => {});
+  }, Math.max(0, wait - since));
+}
+
+/** Presence arrived from the other device (P2P or signal file). */
+function applyRemotePresence(presence, author) {
+  if (!presence) {
+    state.remoteCaret = null;
+    renderRemoteCaret();
+    return;
+  }
+  // Stale signal-file presence must not overwrite fresher P2P caret.
+  if (presence.ts && state.lastPresenceTs &&
+      presence.ts < state.lastPresenceTs) return;
+  if (presence.ts) state.lastPresenceTs = presence.ts;
+  if (presence.typing && author) noteRemoteTyping(author);
+  if (presence.caret && author) {
+    state.remoteCaret = { author, caret: presence.caret, at: now() };
+    renderRemoteCaret();
+    clearTimeout(state.remoteCaretTimer);
+    state.remoteCaretTimer = setTimeout(() => {
+      state.remoteCaret = null;
+      renderRemoteCaret();
+    }, 10000); // fade after ~10s idle
+  }
+}
+
+/** Draw the other author's caret: coloured bar + name flag. */
+function renderRemoteCaret() {
+  const el = $('#remote-caret');
+  if (!el) return;
+  const rc = state.remoteCaret;
+  if (!rc || !CONFIG.AUTHORS[rc.author] || $('#view-entry').hidden) {
+    el.hidden = true;
+    return;
+  }
+  const flag = el.querySelector('.remote-caret-flag');
+  flag.textContent = CONFIG.AUTHORS[rc.author].name;
+  el.className = 'remote-caret caret-' + rc.author;
+  let rect = null, host = null;
+  if (rc.caret.title) {
+    const titleEl = $('#entry-title');
+    host = titleEl.parentElement;
+    const hostRect = host.getBoundingClientRect();
+    const inputRect = titleEl.getBoundingClientRect();
+    // Measure text up to the caret; RTL input is right-aligned.
+    const cs = getComputedStyle(titleEl);
+    const canvas = renderRemoteCaret.canvas ||
+      (renderRemoteCaret.canvas = document.createElement('canvas'));
+    const ctx = canvas.getContext('2d');
+    ctx.font = cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
+    const textW = ctx.measureText(
+      titleEl.value.slice(0, rc.caret.offset)).width;
+    const pad = parseFloat(cs.paddingRight) || 0;
+    rect = {
+      left: inputRect.right - pad - textW,
+      top: inputRect.top + 6,
+      height: inputRect.height - 12,
+    };
+    el.style.left = (rect.left - hostRect.left) + 'px';
+    el.style.top = (rect.top - hostRect.top) + 'px';
+    el.style.height = rect.height + 'px';
+    if (el.parentElement !== host) host.appendChild(el);
+    el.hidden = false;
+    return;
+  }
+  const wrap = document.querySelector(
+    `.block[data-block-id="${CSS.escape(rc.caret.blockId)}"]`);
+  const div = wrap && wrap.querySelector('.block-text');
+  if (!div) { el.hidden = true; return; }
+  host = wrap;
+  const range = document.createRange();
+  let remaining = rc.caret.offset, placed = false;
+  const walker = document.createTreeWalker(div, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (remaining <= node.length) {
+      range.setStart(node, remaining);
+      range.collapse(true);
+      placed = true;
+      break;
+    }
+    remaining -= node.length;
+  }
+  if (!placed) { range.selectNodeContents(div); range.collapse(false); }
+  const rects = range.getClientRects();
+  rect = rects.length ? rects[0] : div.getBoundingClientRect();
+  const hostRect = host.getBoundingClientRect();
+  el.style.left = (rect.left - hostRect.left) + 'px';
+  el.style.top = (rect.top - hostRect.top) + 'px';
+  el.style.height = Math.max(rect.height, 18) + 'px';
+  if (el.parentElement !== host) host.appendChild(el);
+  el.hidden = false;
 }
 
 function pollDelay() {
@@ -852,7 +1099,7 @@ async function pollTick() {
   if (!state.started || document.hidden) return; // visibilitychange restarts
   if (!navigator.onLine && !DEMO_MODE) { schedulePoll(15000); return; }
   if (state.pollInFlight || state.syncing || syncingDays.has(state.date)) {
-    schedulePoll(400);
+    schedulePoll(200);
     return;
   }
   state.pollInFlight = true;
@@ -860,12 +1107,15 @@ async function pollTick() {
     // Open day, entry view only: cheap revision check, download on change.
     if (!$('#view-entry').hidden && state.entry) {
       const date = state.date;
+      const pollStart = performance.now();
       const rev = await state.store.entryRevision(date);
       if (date === state.date && rev !== state.entryRevisions[date]) {
         if (rev === null) {
           state.entryRevisions[date] = null;
         } else {
           const remote = await state.store.loadEntry(date, rev);
+          state.diag.downloadMs = performance.now() - pollStart;
+          renderDiagnostics();
           if (date === state.date && remote) {
             applyRemoteEntry(remote, state.store.cachedEntryRevision(date));
           }
@@ -929,12 +1179,11 @@ function p2pSupported() {
 function stopP2P() {
   clearTimeout(state.p2pSendTimer);
   if (state.p2p) { state.p2p.stop(); state.p2p = null; }
-  if (state.p2pLive) {
-    state.p2pLive = false;
-    state.p2pPeerAuthor = null;
-    const el = $('#presence');
-    if (el && el.classList.contains('p2p-live')) el.hidden = true;
-  }
+  state.p2pLive = false;
+  state.p2pPeerAuthor = null;
+  state.remoteCaret = null;
+  renderRemoteCaret();
+  renderPresencePill();
 }
 
 /** (Re)start the direct channel for the currently open day/author. */
@@ -949,8 +1198,17 @@ function restartP2P() {
     date,
     store: state.store,
     createPeerConnection: () => new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+      // Two STUN endpoints + candidate pool: faster route discovery,
+      // incl. Safari iOS. STUN only finds the route; no data via it.
+      iceServers: [{ urls: ['stun:stun.l.google.com:19302',
+                             'stun:stun1.l.google.com:19302'] }],
+      iceCandidatePoolSize: 2,
+      bundlePolicy: 'max-bundle',
     }),
+    getPresence: () => localPresence(),
+    onPresence: (presence, author) => {
+      if (state.date === date) applyRemotePresence(presence, author);
+    },
     getEntry: () => (state.date === date ? stripTransient(state.entry) : null),
     onEntry: (entry, fromAuthor) => {
       if (state.date === date) applyP2PEntry(entry, fromAuthor);
@@ -959,12 +1217,14 @@ function restartP2P() {
       if (state.date !== date) return;
       state.p2pLive = p2pState === 'live';
       state.p2pPeerAuthor = peerAuthor;
+      state.connState = p2pState === 'live' ? 'p2p'
+        : p2pState === 'connecting' ? 'connecting'
+        : p2pState === 'fallback' ? 'drive' : 'searching';
+      renderPresencePill();
       if (state.p2pLive) {
-        showP2PLivePill();
+        broadcastPresenceSoon(); // caret appears on the other side at once
         schedulePoll(); // Drive poll can relax while P2P carries typing
       } else {
-        const el = $('#presence');
-        if (el && el.classList.contains('p2p-live')) el.hidden = true;
         acceleratePoll(); // back to watching Drive closely
       }
     },
@@ -972,7 +1232,7 @@ function restartP2P() {
   state.p2p.start().catch((e) => console.warn('p2p start failed', e));
 }
 
-/** Send the current entry over the direct channel, debounced ~120ms
+/** Send the current entry over the direct channel, debounced ~60ms
  *  so a burst of keystrokes becomes a handful of small messages. */
 function p2pSendSoon() {
   if (!state.p2p || !state.p2p.isLive()) return;
@@ -981,7 +1241,7 @@ function p2pSendSoon() {
     if (state.p2p && state.entry) {
       state.p2p.sendEntry(stripTransient(state.entry));
     }
-  }, 120);
+  }, 60);
 }
 
 /**
@@ -1018,11 +1278,12 @@ function applyP2PEntry(remote, fromAuthor) {
   if (changed) renderEntryPreservingCaret(prevEntry);
   if (activity && changed) {
     state.lastRemoteEditAt = now();
+    noteRemoteTyping(activity.author);
     showPresence(activity);
   }
   renderStreakChip();
   if (needsUpload) scheduleSyncSoon();
-  if (changed) p2pSendSoon(); // relay the merge; peer converges at once
+  if (changed) { p2pSendSoon(); renderRemoteCaret(); } // relay + caret follows text
 }
 
 function setSyncStatus(kind) {
@@ -1032,7 +1293,10 @@ function setSyncStatus(kind) {
     : { ok: 'נשמר ב־Drive ✓', pending: 'ממתין לסנכרון…', syncing: 'מסנכרן ל־Drive…',
         offline: 'אופליין — יסונכרן כשתחזור הקליטה',
         auth: 'צריך להתחבר מחדש ל־Drive — לחצו כאן' };
-  el.textContent = labels[kind] || '';
+  el.textContent = kind === 'ok' && !DEMO_MODE
+    ? L.formatSyncOk(state.diag.lastSyncMs)
+    : (labels[kind] || '');
+  renderDiagnostics();
   el.className = 'sync-status ' + (kind === 'ok' ? 'ok'
     : kind === 'offline' || kind === 'auth' ? 'offline' : 'pending');
   el.style.cursor = kind === 'auth' ? 'pointer' : '';
@@ -1312,6 +1576,7 @@ function renderBlocks() {
   const texts = container.querySelectorAll('.block-text');
   texts.forEach((el) => el.removeAttribute('data-placeholder'));
   const lastText = texts[texts.length - 1];
+  if (state.remoteCaret) requestAnimationFrame(renderRemoteCaret);
   if (lastText && !lastText.textContent.trim()) {
     lastText.dataset.placeholder = L.entryHasContent(state.entry)
       ? 'המשיכו לכתוב…'
@@ -2043,6 +2308,7 @@ function renderCalendar() {
 }
 
 function renderStreak() {
+  renderDiagnostics();
   const idx = effectiveIndex();
   const s = streakInfo();
   $('#streak-current').textContent = s.current;
@@ -2175,6 +2441,12 @@ function wireChrome() {
     if (e.key === 'ArrowLeft') { e.preventDefault(); openDay(L.addDays(state.date, 1)); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); openDay(L.addDays(state.date, -1)); }
   });
+  document.addEventListener('selectionchange', () => {
+    if ($('#view-entry').hidden) return;
+    const caret = currentLocalCaret();
+    if (caret) { state.localCaret = caret; broadcastPresenceSoon(); }
+  });
+  window.addEventListener('resize', () => renderRemoteCaret());
   window.addEventListener('online', () => {
     if (state.dirty) scheduleSync(0);
     schedulePoll(300);

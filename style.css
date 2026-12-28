@@ -94,7 +94,7 @@ main { max-width: 680px; margin: 0 auto; padding: 14px 16px 24px; }
 #entry-title {
   width: 100%; background: transparent; border: none; outline: none;
   font-size: 26px; font-weight: 700; padding: 8px 2px;
-  border-bottom: 1px solid var(--border); margin-bottom: 12px;
+  margin-bottom: 12px; text-decoration: none;
 }
 #entry-title::placeholder { color: var(--muted); }
 
@@ -107,9 +107,11 @@ main { max-width: 680px; margin: 0 auto; padding: 14px 16px 24px; }
 .block-text:empty::before {
   content: attr(data-placeholder); color: var(--muted); pointer-events: none;
 }
-/* Author colours: soft wash + underline, like a highlighter per person. */
-.show-colors .run-zak   { background: rgba(245, 166, 35, 0.16); border-bottom: 2px solid var(--zak); }
-.show-colors .run-yifat { background: rgba(236, 72, 153, 0.15); border-bottom: 2px solid var(--yifat); }
+/* Author colours: soft wash only — no underline under the text
+ * (Zak: clean document look, identity by colour alone). */
+.show-colors .run-zak   { background: rgba(245, 166, 35, 0.16); color: var(--zak); }
+.show-colors .run-yifat { background: rgba(236, 72, 153, 0.15); color: var(--yifat); }
+.run { text-decoration: none; border-bottom: none; }
 .run { border-radius: 3px; padding: 0 1px; }
 
 .block-meta {
@@ -528,3 +530,24 @@ body.lb-open { overflow: hidden; }
   color: var(--text); border-color: rgba(245, 166, 35, 0.55);
   background: rgba(245, 166, 35, 0.12);
 }
+
+/* ---------- remote caret + diagnostics (2026-12-28) ---------- */
+.title-wrap { position: relative; }
+.block { position: relative; }
+.remote-caret {
+  position: absolute; width: 2px; border-radius: 2px;
+  pointer-events: none; z-index: 5;
+  transition: left 0.12s ease, top 0.12s ease;
+}
+.remote-caret[hidden] { display: none; }
+.remote-caret.caret-zak { background: var(--zak); }
+.remote-caret.caret-yifat { background: var(--yifat); }
+.remote-caret-flag {
+  position: absolute; top: -18px; inset-inline-start: -2px;
+  font-size: 10.5px; font-weight: 700; line-height: 1;
+  padding: 2px 6px; border-radius: 6px 6px 6px 0;
+  color: #141210; white-space: nowrap;
+}
+.caret-zak .remote-caret-flag { background: var(--zak); }
+.caret-yifat .remote-caret-flag { background: var(--yifat); color: #fff; }
+.diagnostics { font-size: 12px; opacity: 0.75; }
