@@ -292,13 +292,228 @@
   }
 
   /**
-   * Merge two versions of one day's entry (local unsynced vs Drive).
-   * Block-level last-writer-wins by updatedAt. If `base` (the last synced
-   * snapshot) is given and BOTH sides changed the same block since base,
-   * the newer version wins the block and the older is preserved right
-   * after it as a conflict copy — text is never silently lost.
-   * Deletes propagate via tombstones unless the block was edited after
-   * the delete.
+   * The single edit that turns oldText into newText, as a replaced range
+   * plus inserted text (common-prefix / common-suffix diff, same model
+   * as applyTextEdit). Simultaneous typing in one paragraph produces two
+   * of these against the shared base; if their ranges do not overlap,
+   * both can be applied — that is the co-editing merge.
+   */
+  function diffEdit(oldText, newText) {
+    oldText = oldText || ''; newText = newText || '';
+    var maxPrefix = Math.min(oldText.length, newText.length);
+    var prefix = 0;
+    while (prefix < maxPrefix && oldText[prefix] === newText[prefix]) prefix++;
+    var maxSuffix = Math.min(oldText.length - prefix, newText.length - prefix);
+    var suffix = 0;
+    while (suffix < maxSuffix &&
+           oldText[oldText.length - 1 - suffix] === newText[newText.length - 1 - suffix]) {
+      suffix++;
+    }
+    return {
+      start: prefix,
+      end: oldText.length - suffix,
+      inserted: newText.slice(prefix, newText.length - suffix),
+    };
+  }
+
+  /**
+   * Where a caret offset lands after oldText became newText (remote edit
+   * arriving while typing): unchanged before the edit, shifted by the
+   * size delta after it, clamped to the end of the inserted text when
+   * the caret sat inside the replaced range.
+   */
+  function adjustOffsetForEdit(oldText, newText, offset) {
+    var e = diffEdit(oldText, newText);
+    if (offset <= e.start) return offset;
+    var delta = e.inserted.length - (e.end - e.start);
+    if (offset >= e.end) return offset + delta;
+    return e.start + e.inserted.length;
+  }
+
+  function editsOverlap(a, b) {
+    var aInsert = a.start === a.end, bInsert = b.start === b.end;
+    if (aInsert && bInsert) return false; // both kept, ordered deterministically
+    if (aInsert) return b.start < a.start && a.start < b.end;
+    if (bInsert) return a.start < b.start && b.start < a.end;
+    return Math.max(a.start, b.start) < Math.min(a.end, b.end);
+  }
+
+  /** Deterministic winner between two block versions (same on both phones). */
+  function compareBlockVersions(a, b) {
+    if ((a.updatedAt || 0) !== (b.updatedAt || 0)) {
+      return (a.updatedAt || 0) - (b.updatedAt || 0);
+    }
+    var ka = (a.lastEditor || '') + '|' + blockContentKey(a);
+    var kb = (b.lastEditor || '') + '|' + blockContentKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  }
+
+  /**
+   * Three-way merge of one text paragraph both sides edited since base.
+   * Non-overlapping edits (Zak appends at the end while Yifat inserts at
+   * the start — the normal simultaneous-typing case) merge into one
+   * paragraph with both authors' runs intact. Returns null when the
+   * edits truly overlap (both rewrote the same words); the caller then
+   * keeps both versions as a conflict copy so nothing is lost.
+   */
+  function mergeTextBlocks(local, remote, base) {
+    if (!base || base.type !== 'text' ||
+        local.type !== 'text' || remote.type !== 'text') return null;
+    var baseText = runsToText(base.runs);
+    var sides = [local, remote].map(function (side) {
+      var edit = diffEdit(baseText, runsToText(side.runs));
+      // The inserted runs, with their original authors, from that side.
+      edit.runs = sliceRuns(side.runs, edit.start,
+                            edit.start + edit.inserted.length);
+      edit.author = side.lastEditor || side.author || '';
+      edit.updatedAt = side.updatedAt || 0;
+      return edit;
+    });
+    var a = sides[0], b = sides[1];
+    if (a.start === b.start && a.end === b.end && a.inserted === b.inserted) {
+      // Identical change on both sides: keep the deterministic winner.
+      return JSON.parse(JSON.stringify(
+        compareBlockVersions(local, remote) >= 0 ? local : remote));
+    }
+    if (editsOverlap(a, b)) return null;
+    // Order edits by position; an insertion at the start of the other's
+    // replaced range goes before it; two insertions at one point order
+    // by author+text so both phones build the identical paragraph.
+    var edits = sides.slice().sort(function (x, y) {
+      if (x.start !== y.start) return x.start - y.start;
+      var xIns = x.start === x.end, yIns = y.start === y.end;
+      if (xIns !== yIns) return xIns ? -1 : 1;
+      var kx = x.author + '|' + x.inserted, ky = y.author + '|' + y.inserted;
+      return kx < ky ? -1 : kx > ky ? 1 : 0;
+    });
+    var runs = [], pos = 0;
+    edits.forEach(function (edit) {
+      runs = runs.concat(sliceRuns(base.runs, pos, edit.start));
+      runs = runs.concat(edit.runs);
+      pos = Math.max(pos, edit.end);
+    });
+    runs = runs.concat(sliceRuns(base.runs, pos, baseText.length));
+    var newer = compareBlockVersions(local, remote) >= 0 ? local : remote;
+    return {
+      id: base.id, type: 'text',
+      author: base.author || newer.author,
+      lastEditor: newer.lastEditor || newer.author,
+      createdAt: Math.min(local.createdAt || 0, remote.createdAt || 0) ||
+                 base.createdAt || 0,
+      updatedAt: Math.max(local.updatedAt || 0, remote.updatedAt || 0),
+      runs: normalizeRuns(runs),
+    };
+  }
+
+  /**
+   * Title merge. One side changed since base -> that side. Both changed
+   * to different manual titles -> both are kept ("A · B", deterministic
+   * order) rather than one silently overwriting the other. Clearing to
+   * the auto weekday never beats a manual title written meanwhile.
+   */
+  function mergeTitle(local, remote, base) {
+    var lt = local || { text: '', author: null, updatedAt: 0 };
+    var rt = remote || { text: '', author: null, updatedAt: 0 };
+    if (!base) { // no shared snapshot: cannot tell who changed, LWW
+      return (lt.updatedAt || 0) >= (rt.updatedAt || 0) ? lt : rt;
+    }
+    var bt = base;
+    if (lt.text === rt.text) {
+      return (lt.updatedAt || 0) >= (rt.updatedAt || 0) ? lt : rt;
+    }
+    var lChanged = lt.text !== bt.text, rChanged = rt.text !== bt.text;
+    if (lChanged && !rChanged) return lt;
+    if (rChanged && !lChanged) return rt;
+    if (!lChanged && !rChanged) return lt;
+    if (!lt.text) return rt;
+    if (!rt.text) return lt;
+    if (lt.text.indexOf(rt.text) !== -1) return lt;
+    if (rt.text.indexOf(lt.text) !== -1) return rt;
+    var pair = [lt, rt].sort(function (x, y) {
+      var kx = (x.author || '') + '|' + x.text;
+      var ky = (y.author || '') + '|' + y.text;
+      return kx < ky ? -1 : kx > ky ? 1 : 0;
+    });
+    var newer = (lt.updatedAt || 0) >= (rt.updatedAt || 0) ? lt : rt;
+    return {
+      text: pair[0].text + ' · ' + pair[1].text,
+      author: newer.author,
+      updatedAt: Math.max(lt.updatedAt || 0, rt.updatedAt || 0),
+    };
+  }
+
+  /**
+   * Canonical form for change/convergence checks: transient upload
+   * placeholders and empty writing-area paragraphs carry no content and
+   * differ per device, so they are ignored; tombstones are sorted.
+   */
+  function canonicalEntry(entry) {
+    if (!entry) return null;
+    var copy = JSON.parse(JSON.stringify(entry));
+    copy.blocks = (copy.blocks || []).filter(function (b) {
+      return !b.uploading && !isEmptyTextBlock(b);
+    });
+    copy.blocks.forEach(function (b) {
+      delete b.localPreview; delete b.progress; delete b._file;
+    });
+    copy.deletedBlocks = (copy.deletedBlocks || []).slice().sort(
+      function (x, y) { return x.id < y.id ? -1 : x.id > y.id ? 1 : 0; });
+    return copy;
+  }
+
+  function entriesEqual(a, b) {
+    return JSON.stringify(canonicalEntry(a)) ===
+           JSON.stringify(canonicalEntry(b));
+  }
+
+  /**
+   * Who (other than `selfAuthor`) changed the remote entry since base,
+   * and when — drives the gentle "יפעת כותבת עכשיו…" presence line.
+   * Returns {author, updatedAt} or null.
+   */
+  function remoteActivity(base, remote, selfAuthor) {
+    if (!remote) return null;
+    var best = null;
+    function consider(author, updatedAt) {
+      if (!author || author === selfAuthor) return;
+      if (!best || (updatedAt || 0) > best.updatedAt) {
+        best = { author: author, updatedAt: updatedAt || 0 };
+      }
+    }
+    var baseById = {};
+    ((base && base.blocks) || []).forEach(function (b) { baseById[b.id] = b; });
+    (remote.blocks || []).forEach(function (b) {
+      var b0 = baseById[b.id];
+      if (!b0 || blockContentKey(b) !== blockContentKey(b0)) {
+        consider(b.lastEditor || b.author, b.updatedAt);
+      }
+    });
+    var bt = (base && base.title) || { text: '' };
+    if (remote.title && remote.title.text !== bt.text) {
+      consider(remote.title.author, remote.title.updatedAt);
+    }
+    return best;
+  }
+
+  /**
+   * Merge two versions of one day's entry (local vs Drive), three-way
+   * against `base` (the last snapshot both sides shared). This is the
+   * simultaneous-typing merge; it is deterministic — both phones compute
+   * the identical result from the same inputs, so repeated poll/sync
+   * rounds converge instead of flip-flopping:
+   *  - Different blocks edited: both kept.
+   *  - Same paragraph, non-overlapping edits: merged run-by-run with
+   *    author colours intact (mergeTextBlocks).
+   *  - Same paragraph, overlapping edits: deterministic winner in place,
+   *    the other version preserved right after it as a conflict copy —
+   *    text is never silently lost, and the copy's id is deterministic
+   *    so re-merging never duplicates it.
+   *  - Delete vs edit: an edit made since base beats a tombstone (the
+   *    paragraph survives); deleting an untouched paragraph propagates.
+   *  - Blocks added on both sides slot after their nearest base
+   *    neighbour, ordered by (createdAt, id) — same order on both phones.
+   *  - Empty writing-area paragraphs are pruned (except the local
+   *    trailing one) so the two devices' empty blocks never accumulate.
    */
   function mergeEntries(local, remote, base) {
     if (!local) return remote;
@@ -329,7 +544,7 @@
       var winner;
       if (l && r) {
         if (blockContentKey(l) === blockContentKey(r)) {
-          winner = (l.updatedAt >= r.updatedAt) ? l : r;
+          winner = compareBlockVersions(l, r) >= 0 ? l : r;
         } else {
           var b0 = baseById[id];
           var lChanged = !b0 || blockContentKey(l) !== blockContentKey(b0);
@@ -337,62 +552,141 @@
           if (b0 && lChanged && !rChanged) winner = l;
           else if (b0 && rChanged && !lChanged) winner = r;
           else if (b0 && lChanged && rChanged) {
-            // True conflict: keep both.
-            var newer = (l.updatedAt >= r.updatedAt) ? l : r;
-            var older = (newer === l) ? r : l;
-            winner = newer;
-            var copy = JSON.parse(JSON.stringify(older));
-            copy.id = id + '__conflict_' + (older.updatedAt || 0);
-            copy.conflictOf = id;
-            copy.createdAt = older.createdAt || newer.createdAt || 0;
-            conflictCopies[id] = copy;
+            // Both edited the same block: try a run-level merge first
+            // (the simultaneous-typing case); only a true overlap falls
+            // back to keeping both versions.
+            winner = mergeTextBlocks(l, r, b0);
+            if (!winner) {
+              var newer = compareBlockVersions(l, r) >= 0 ? l : r;
+              var older = (newer === l) ? r : l;
+              winner = newer;
+              var copy = JSON.parse(JSON.stringify(older));
+              copy.id = id + '__conflict_' + (older.updatedAt || 0);
+              copy.conflictOf = id;
+              copy.createdAt = older.createdAt || newer.createdAt || 0;
+              conflictCopies[id] = copy;
+            }
           } else {
-            winner = (l.updatedAt >= r.updatedAt) ? l : r;
+            winner = compareBlockVersions(l, r) >= 0 ? l : r;
           }
         }
       } else {
         winner = l || r;
       }
-      // Tombstone wins unless the block was edited after the delete.
-      if (tomb[id] && tomb[id] >= (winner.updatedAt || 0)) {
-        delete conflictCopies[id];
-        return;
+      // Tombstone: deletes an untouched block, but an edit made since
+      // base beats a simultaneous delete — the text survives. (Without
+      // a base, fall back to timestamps.)
+      if (tomb[id]) {
+        var bBase = baseById[id];
+        var editedSinceBase = bBase &&
+          blockContentKey(winner) !== blockContentKey(bBase);
+        if (!editedSinceBase && tomb[id] >= (winner.updatedAt || 0)) {
+          delete conflictCopies[id];
+          return;
+        }
+        if (editedSinceBase) delete tomb[id]; // resurrection is settled
       }
       mergedById[id] = winner;
     });
 
-    // Order: local order first; remote-only blocks slot in after their
-    // nearest preceding neighbour from the remote order.
-    var order = [];
-    (local.blocks || []).forEach(function (b) {
-      if (mergedById[b.id] && order.indexOf(b.id) === -1) order.push(b.id);
+    // A conflict copy generated here may already exist as a real block
+    // (the other phone merged first and uploaded it): never duplicate.
+    Object.keys(conflictCopies).forEach(function (id) {
+      if (mergedById[conflictCopies[id].id]) delete conflictCopies[id];
     });
-    (remote.blocks || []).forEach(function (b, i) {
-      if (!mergedById[b.id] || order.indexOf(b.id) !== -1) return;
-      var insertAt = order.length;
-      for (var j = i - 1; j >= 0; j--) {
-        var pos = order.indexOf(remote.blocks[j].id);
-        if (pos !== -1) { insertAt = pos + 1; break; }
+
+    // Prune empty writing-area paragraphs, keeping only the local
+    // trailing one (where the caret may be). They carry no content, and
+    // unioning both devices' empties would accumulate forever.
+    var localBlocks = local.blocks || [];
+    var localTrailing = localBlocks[localBlocks.length - 1];
+    Object.keys(mergedById).forEach(function (id) {
+      var b = mergedById[id];
+      if (isEmptyTextBlock(b) && !(localTrailing && id === localTrailing.id)) {
+        delete mergedById[id];
+        delete conflictCopies[id];
       }
-      order.splice(insertAt, 0, b.id);
     });
+
+    // Deterministic order. With a base: base order for shared blocks,
+    // additions grouped after their nearest preceding base block and
+    // sorted by (createdAt, id). Without a base: local order, with
+    // remote-only blocks after their nearest preceding neighbour.
+    var order = [];
+    function place(id) { if (order.indexOf(id) === -1) order.push(id); }
+    if (base && (base.blocks || []).length) {
+      (base.blocks || []).forEach(function (b) {
+        if (mergedById[b.id]) place(b.id);
+      });
+      var additions = [];
+      [local, remote].forEach(function (side) {
+        var anchor = null;
+        (side.blocks || []).forEach(function (b) {
+          if (baseById[b.id]) { anchor = b.id; return; }
+          if (mergedById[b.id] && order.indexOf(b.id) === -1 &&
+              !additions.some(function (x) { return x.id === b.id; })) {
+            additions.push({ id: b.id, anchor: anchor,
+                             createdAt: mergedById[b.id].createdAt || 0 });
+          }
+        });
+      });
+      additions.sort(function (x, y) {
+        if (x.createdAt !== y.createdAt) return x.createdAt - y.createdAt;
+        return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
+      });
+      additions.forEach(function (add) {
+        if (order.indexOf(add.id) !== -1) return;
+        var insertAt = add.anchor ? order.indexOf(add.anchor) + 1 : 0;
+        if (insertAt <= 0 && add.anchor) insertAt = order.length;
+        // Stay behind earlier additions anchored to the same base block.
+        while (insertAt < order.length &&
+               additions.some(function (x) {
+                 return x.id === order[insertAt] && x.anchor === add.anchor;
+               })) insertAt++;
+        order.splice(insertAt, 0, add.id);
+      });
+      // Anything left (e.g. conflict copies from the other phone).
+      [local, remote].forEach(function (side) {
+        (side.blocks || []).forEach(function (b, i) {
+          if (!mergedById[b.id] || order.indexOf(b.id) !== -1) return;
+          var insertAt = order.length;
+          for (var j = i - 1; j >= 0; j--) {
+            var pos = order.indexOf(side.blocks[j].id);
+            if (pos !== -1) { insertAt = pos + 1; break; }
+          }
+          order.splice(insertAt, 0, b.id);
+        });
+      });
+    } else {
+      (local.blocks || []).forEach(function (b) {
+        if (mergedById[b.id]) place(b.id);
+      });
+      (remote.blocks || []).forEach(function (b, i) {
+        if (!mergedById[b.id] || order.indexOf(b.id) !== -1) return;
+        var insertAt = order.length;
+        for (var j = i - 1; j >= 0; j--) {
+          var pos = order.indexOf(remote.blocks[j].id);
+          if (pos !== -1) { insertAt = pos + 1; break; }
+        }
+        order.splice(insertAt, 0, b.id);
+      });
+    }
 
     var blocks = [];
+    var seen = {};
     order.forEach(function (id) {
+      if (seen[id] || !mergedById[id]) return;
+      seen[id] = true;
       blocks.push(mergedById[id]);
-      if (conflictCopies[id]) blocks.push(conflictCopies[id]);
+      var copy = conflictCopies[id];
+      if (copy && !seen[copy.id]) { seen[copy.id] = true; blocks.push(copy); }
     });
-
-    // Title: last writer wins.
-    var lt = local.title || { text: '', updatedAt: 0 };
-    var rt = remote.title || { text: '', updatedAt: 0 };
-    var title = ((lt.updatedAt || 0) >= (rt.updatedAt || 0)) ? lt : rt;
 
     return {
       date: date,
-      title: title,
+      title: mergeTitle(local.title, remote.title, base && base.title),
       blocks: blocks,
-      deletedBlocks: Object.keys(tomb).map(function (id) {
+      deletedBlocks: Object.keys(tomb).sort().map(function (id) {
         return { id: id, deletedAt: tomb[id] };
       }),
       version: Math.max(local.version || 1, remote.version || 1),
@@ -450,6 +744,10 @@
     emptyEntry: emptyEntry, blockHasContent: blockHasContent,
     entryHasContent: entryHasContent, indexSummary: indexSummary,
     mergeEntries: mergeEntries,
+    diffEdit: diffEdit, adjustOffsetForEdit: adjustOffsetForEdit,
+    mergeTextBlocks: mergeTextBlocks, mergeTitle: mergeTitle,
+    canonicalEntry: canonicalEntry, entriesEqual: entriesEqual,
+    remoteActivity: remoteActivity,
     emptyIndex: emptyIndex, applyEntryToIndex: applyEntryToIndex,
     mergeIndex: mergeIndex,
     weekdayTitle: weekdayTitle, displayTitle: displayTitle,

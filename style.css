@@ -510,3 +510,15 @@ body.lb-open { overflow: hidden; }
 /* Writing area a touch shorter so photo button + hint stay reachable. */
 #blocks { min-height: 30vh; }
 .feed-excerpt { line-clamp: 3; }
+
+/* ---------- co-editing presence (2026-12-28) ---------- */
+/* Gentle "יפעת כותבת עכשיו…" line above the title; fades by itself. */
+.presence {
+  display: inline-flex; align-items: center; gap: 2px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 999px; padding: 3px 12px 3px 8px;
+  font-size: 13.5px; color: var(--muted); margin-bottom: 6px;
+  transition: opacity 0.6s ease;
+}
+.presence[hidden] { display: none; }
+.presence.fading { opacity: 0; }

@@ -4,9 +4,14 @@
  *
  * Reliability model (the whole point):
  *   1. Every keystroke is written to localStorage immediately.
- *   2. A background sync merges with Drive and uploads, debounced ~2s,
+ *   2. A background sync merges with Drive and uploads ~800ms after a
+ *      typing pause (at least every ~3s while typing continuously),
  *      retrying with backoff until Drive confirms. No Save button.
- *   3. The header always shows the sync state.
+ *   3. While a day is open and the tab is visible, the day is polled
+ *      every ~3s (cheap revision check first) so Zak and Yifat can type
+ *      in the same entry at the same time and see each other within
+ *      seconds. Merges are three-way and deterministic (logic.js).
+ *   4. The header always shows the sync state.
  * If CLIENT_ID below is empty, the app runs in local demo mode
  * (localStorage acts as a fake Drive) so the UI can be tried at once.
  * ===================================================================== */
@@ -52,9 +57,19 @@ const LS = {
 /* =====================================================================
  * Stores: same interface for demo (localStorage) and real Drive.
  *   loadIndex/saveIndex, loadEntry(date)/saveEntry(entry),
+ *   entryRevision(date)/indexRevision() -> cheap change token or null,
+ *   cachedEntryRevision(date)/cachedIndexRevision() -> last known token,
  *   uploadPhoto(date, file, onProgress) -> {fileId, name},
  *   photoSrc(block) -> URL string for <img>
  * ===================================================================== */
+
+function revisionHash(obj) {
+  if (!obj) return null;
+  const s = JSON.stringify(obj);
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return 'h' + h.toString(36) + ':' + s.length;
+}
 
 class DemoStore {
   async init() { seedDemoIfNeeded(); }
@@ -62,6 +77,10 @@ class DemoStore {
   async saveIndex(index) { LS.set('demo:index', index); }
   async loadEntry(date) { return LS.get('demo:entry:' + date, null); }
   async saveEntry(entry) { LS.set('demo:entry:' + entry.date, stripTransient(entry)); }
+  async entryRevision(date) { return revisionHash(LS.get('demo:entry:' + date, null)); }
+  async indexRevision() { return revisionHash(LS.get('demo:index', null)); }
+  cachedEntryRevision(date) { return revisionHash(LS.get('demo:entry:' + date, null)); }
+  cachedIndexRevision() { return revisionHash(LS.get('demo:index', null)); }
   async uploadPhoto(date, file) {
     // Downscale so demo photos fit in localStorage; real Drive keeps originals.
     const dataUrl = await downscaleToDataUrl(file, 1400, 0.82);
@@ -150,6 +169,10 @@ class DriveStore {
     this.accessToken = null;
     this.folderCache = LS.get('drive:folders', {}); // path -> folderId
     this.photoUrlCache = new Map();
+    // fileId + revision per entry/index, so polling is one metadata
+    // request and unchanged files are never re-downloaded.
+    this.entryFiles = {}; // date -> {id, revision}
+    this.indexFile = null; // {id, revision}
     this.onAuthExpired = null; // set by auth code; returns Promise<token>
   }
 
@@ -170,9 +193,31 @@ class DriveStore {
     const q = encodeURIComponent(
       `'${parentId}' in parents and name = '${name.replace(/'/g, "\\'")}' and trashed = false`);
     const res = await this.api(
-      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,mimeType)&pageSize=10`);
+      'https://www.googleapis.com/drive/v3/files?q=' + q +
+      '&fields=files(id,name,mimeType,modifiedTime,md5Checksum,headRevisionId,size)' +
+      '&pageSize=10');
     const data = await res.json();
     return data.files && data.files[0] ? data.files[0] : null;
+  }
+
+  revisionOf(meta) {
+    if (!meta) return null;
+    return meta.headRevisionId || meta.md5Checksum ||
+      (meta.modifiedTime ? meta.modifiedTime + ':' + (meta.size || '') : null) ||
+      meta.id;
+  }
+
+  async fileMeta(fileId) {
+    try {
+      const res = await this.api(
+        `https://www.googleapis.com/drive/v3/files/${fileId}` +
+        '?fields=id,name,modifiedTime,md5Checksum,headRevisionId,size,trashed');
+      const meta = await res.json();
+      return meta.trashed ? null : meta;
+    } catch (err) {
+      if (String(err.message).includes('404')) return null;
+      throw err;
+    }
   }
 
   async ensureFolder(parentId, name, cacheKey) {
@@ -219,45 +264,110 @@ class DriveStore {
     return res.json();
   }
 
-  async uploadJson(parentId, name, obj) {
-    const existing = await this.findChild(parentId, name);
+  /** Create or replace a JSON file. Returns {id, revision}. */
+  async uploadJson(parentId, name, obj, knownFile) {
+    const existing = knownFile && knownFile.id
+      ? knownFile : await this.findChild(parentId, name);
     const body = JSON.stringify(obj);
+    const fields = 'fields=id,modifiedTime,md5Checksum,headRevisionId,size';
+    let meta;
     if (existing) {
-      await this.api(
-        `https://www.googleapis.com/upload/drive/v3/files/${existing.id}?uploadType=media`,
+      const res = await this.api(
+        `https://www.googleapis.com/upload/drive/v3/files/${existing.id}` +
+        `?uploadType=media&${fields}`,
         { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
-      return existing.id;
+      meta = await res.json().catch(() => ({ id: existing.id }));
+    } else {
+      const boundary = 'zyj' + uid();
+      const multipart =
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+        JSON.stringify({ name, parents: [parentId], mimeType: 'application/json' }) +
+        `\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`;
+      const res = await this.api(
+        `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&${fields}`, {
+          method: 'POST',
+          headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+          body: multipart,
+        });
+      meta = await res.json();
     }
-    const boundary = 'zyj' + uid();
-    const multipart =
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
-      JSON.stringify({ name, parents: [parentId], mimeType: 'application/json' }) +
-      `\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`;
-    const res = await this.api(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-        method: 'POST',
-        headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
-        body: multipart,
-      });
-    return (await res.json()).id;
+    return { id: meta.id, revision: this.revisionOf(meta) };
   }
 
-  async loadIndex() {
-    const f = await this.findChild(CONFIG.JOURNAL_FOLDER_ID, 'index.json');
-    return f ? this.downloadJson(f.id) : null;
-  }
-  async saveIndex(index) {
-    await this.uploadJson(CONFIG.JOURNAL_FOLDER_ID, 'index.json', index);
-  }
-  async loadEntry(date) {
+  async locateEntryFile(date) {
+    const cached = this.entryFiles[date];
+    if (cached && cached.id) {
+      const meta = await this.fileMeta(cached.id);
+      if (meta) {
+        this.entryFiles[date] = { id: meta.id, revision: this.revisionOf(meta) };
+        return this.entryFiles[date];
+      }
+      delete this.entryFiles[date];
+    }
     const folder = await this.dayFolder(date, false);
     if (!folder) return null;
     const f = await this.findChild(folder, 'entry.json');
+    if (!f) return null;
+    this.entryFiles[date] = { id: f.id, revision: this.revisionOf(f) };
+    return this.entryFiles[date];
+  }
+
+  async locateIndexFile() {
+    if (this.indexFile && this.indexFile.id) {
+      const meta = await this.fileMeta(this.indexFile.id);
+      if (meta) {
+        this.indexFile = { id: meta.id, revision: this.revisionOf(meta) };
+        return this.indexFile;
+      }
+      this.indexFile = null;
+    }
+    const f = await this.findChild(CONFIG.JOURNAL_FOLDER_ID, 'index.json');
+    if (!f) return null;
+    this.indexFile = { id: f.id, revision: this.revisionOf(f) };
+    return this.indexFile;
+  }
+
+  async entryRevision(date) {
+    const f = await this.locateEntryFile(date);
+    return f ? f.revision : null;
+  }
+  async indexRevision() {
+    const f = await this.locateIndexFile();
+    return f ? f.revision : null;
+  }
+  cachedEntryRevision(date) {
+    const f = this.entryFiles[date];
+    return f ? f.revision : null;
+  }
+  cachedIndexRevision() { return this.indexFile ? this.indexFile.revision : null; }
+
+  async loadIndex(knownRevision) {
+    if (knownRevision && this.indexFile && this.indexFile.id) {
+      const data = await this.downloadJson(this.indexFile.id);
+      this.indexFile.revision = knownRevision;
+      return data;
+    }
+    const f = await this.locateIndexFile();
+    return f ? this.downloadJson(f.id) : null;
+  }
+  async saveIndex(index) {
+    this.indexFile = await this.uploadJson(
+      CONFIG.JOURNAL_FOLDER_ID, 'index.json', index, this.indexFile);
+  }
+  async loadEntry(date, knownRevision) {
+    const cached = this.entryFiles[date];
+    if (knownRevision && cached && cached.id) {
+      const data = await this.downloadJson(cached.id);
+      cached.revision = knownRevision;
+      return data;
+    }
+    const f = await this.locateEntryFile(date);
     return f ? this.downloadJson(f.id) : null;
   }
   async saveEntry(entry) {
     const folder = await this.dayFolder(entry.date, true);
-    await this.uploadJson(folder, 'entry.json', stripTransient(entry));
+    this.entryFiles[entry.date] = await this.uploadJson(
+      folder, 'entry.json', stripTransient(entry), this.entryFiles[entry.date]);
   }
 
   /** Resumable upload — originals, chunked, survives flaky reception. */
@@ -318,16 +428,27 @@ const state = {
   author: LS.get('author', 'zak'),
   date: L.todayISO(),
   entry: null,        // current day, local copy (source of truth on device)
-  base: null,         // last synced snapshot of current day (for merging)
+  base: null,         // last snapshot shared with Drive (merge ancestor)
   index: L.emptyIndex(),
   dirty: false,       // local changes not yet confirmed by the store
+  dirtySince: 0,      // when the current dirty streak began (sync cap)
   syncing: false,
+  syncQueued: false,  // a sync was requested while one was in flight
   retryDelay: 2000,
   syncTimer: null,
   showColors: LS.get('showColors', true),
   feedShown: 30,
   calMonth: L.todayISO().slice(0, 7), // YYYY-MM
   started: false,
+  // Co-editing: last revision seen per day + index, polling state.
+  entryRevisions: {}, // date -> revision token last merged/uploaded
+  indexRevision: null,
+  pollTimer: null,
+  pollInFlight: false,
+  pollFailures: 0,
+  lastIndexPollAt: 0,
+  presenceTimer: null,
+  pendingRemote: null, // remote entry held back during IME composition
 };
 
 function saveLocalEntry() {
@@ -337,13 +458,24 @@ function saveLocalEntry() {
 }
 
 function markDirty() {
+  if (!state.dirty) state.dirtySince = now();
   state.dirty = true;
   feedEntryCache.delete(state.date); // feed thumbs/excerpt must not go stale
   saveLocalEntry();          // keystroke is safe on-device right now
   setSyncStatus('pending');
-  scheduleSync(2000);        // …and reaches Drive moments later
+  scheduleSyncSoon();        // …and reaches Drive within seconds
   renderStreakChip();
   celebrateStreakIfFirstToday();
+}
+
+/**
+ * Co-editing cadence: upload ~800ms after a typing pause, but never let
+ * continuous typing starve the sync — at most ~3s from the first unsynced
+ * keystroke, so the other phone sees the text a few seconds later.
+ */
+function scheduleSyncSoon() {
+  const cap = state.dirtySince ? state.dirtySince + 3000 - now() : 800;
+  scheduleSync(Math.max(0, Math.min(800, cap)));
 }
 
 /** A little joy: the moment today's entry first exists, the flame pulses. */
@@ -371,30 +503,47 @@ const syncingDays = new Set();
 /**
  * Sync one day (the open day, or a previous day left dirty) plus the index.
  * Works from localStorage snapshots so it is safe after navigating away.
- * Returns true if the merge changed the open day's content.
+ * Before uploading it re-reads Drive (skipping the download when the
+ * revision is unchanged) and three-way merges, so a simultaneous edit
+ * from the other phone is folded in, never overwritten. Uploads happen
+ * only when the merge actually differs from what Drive already has.
+ * Returns {changed, prevEntry} for the open day, for caret-aware render.
  */
 async function syncDay(date) {
-  if (syncingDays.has(date)) return false;
+  if (syncingDays.has(date)) return { changed: false };
   syncingDays.add(date);
   try {
     const isOpen = date === state.date;
     const local = isOpen ? state.entry : LS.get('entry:' + date, null);
     const base = isOpen ? state.base : LS.get('base:' + date, null);
-    const localUpdatedAt = local ? local.updatedAt : 0;
-    const localTitle = local ? local.title : null;
-    if (!local) return false;
-    // Merge with whatever is in Drive now (Yifat may have written meanwhile).
-    const remote = await state.store.loadEntry(date);
+    if (!local) return { changed: false };
+    const localUpdatedAt = local.updatedAt;
+    const prevEntry = isOpen
+      ? JSON.parse(JSON.stringify(stripTransient(local))) : null;
+
+    // Remote: download only if the revision moved since we last merged.
+    let remote = null;
+    const rev = await state.store.entryRevision(date);
+    if (rev && rev === state.entryRevisions[date] && base) {
+      remote = base;
+    } else {
+      remote = await state.store.loadEntry(date, rev);
+      state.entryRevisions[date] = state.store.cachedEntryRevision(date);
+    }
+    const activity = isOpen ? L.remoteActivity(base, remote, state.author) : null;
     const merged = L.mergeEntries(local, remote, base);
-    const changedByMerge = JSON.stringify(stripTransient(merged)) !==
-                           JSON.stringify(stripTransient(local));
-    await state.store.saveEntry(merged);
+    const changedByMerge = !L.entriesEqual(merged, local);
+    const needsUpload = !L.entriesEqual(merged, remote);
+    if (needsUpload) {
+      await state.store.saveEntry(merged);
+      state.entryRevisions[date] = state.store.cachedEntryRevision(date);
+    }
     const newBase = JSON.parse(JSON.stringify(stripTransient(merged)));
     // Did the user keep typing in this day while the sync was in flight?
     // Then the newest keystrokes are not in what we just saved: stay dirty
     // and sync again, instead of clearing the flag and losing them.
-    const editedDuringSync = isOpen && state.entry === local &&
-      local.updatedAt !== localUpdatedAt;
+    const stillOpen = date === state.date && state.entry === local;
+    const editedDuringSync = stillOpen && local.updatedAt !== localUpdatedAt;
     LS.set('entry:' + date, editedDuringSync ? local : merged);
     LS.set('base:' + date, newBase);
     LS.set('dirty:' + date, editedDuringSync);
@@ -402,38 +551,53 @@ async function syncDay(date) {
     // sync of a day the user has since navigated away from must never
     // clobber the newly opened day's state (found in testing 2026-12-28:
     // write, quickly switch day, sync completes -> wrong entry in state).
-    const stillOpen = date === state.date && state.entry === local;
     if (stillOpen) {
-      if (local.title !== localTitle) merged.title = local.title;
-      state.entry = merged;
+      if (editedDuringSync) {
+        // Keystrokes landed while uploading: fold them over the saved
+        // snapshot instead of replacing the entry and dropping them.
+        state.entry = L.mergeEntries(local, newBase, base);
+        state.dirty = !L.entriesEqual(state.entry, newBase);
+        LS.set('entry:' + date, state.entry);
+        LS.set('dirty:' + date, state.dirty);
+        if (state.dirty) scheduleSyncSoon();
+      } else {
+        state.entry = merged;
+        state.dirty = false;
+        state.dirtySince = 0;
+      }
       state.base = newBase;
-      state.dirty = editedDuringSync;
-      if (editedDuringSync) scheduleSync(500);
+      if (activity) showPresence(activity);
     }
-    // Index: merge remote index (freezes, other days) with ours, apply day.
+    // Index: merge remote index (freezes, other days) with ours, apply
+    // day, upload only if that changes what Drive has.
     const remoteIndex = await state.store.loadIndex();
-    state.index = L.applyEntryToIndex(
+    state.indexRevision = state.store.cachedIndexRevision();
+    const mergedIndex = L.applyEntryToIndex(
       L.mergeIndex(state.index, remoteIndex), merged);
-    await state.store.saveIndex(state.index);
+    state.index = mergedIndex;
+    if (JSON.stringify(mergedIndex) !== JSON.stringify(remoteIndex)) {
+      await state.store.saveIndex(mergedIndex);
+      state.indexRevision = state.store.cachedIndexRevision();
+    }
     state.indexDirty = false;
     LS.set('index', state.index);
-    return stillOpen && changedByMerge;
+    return { changed: stillOpen && changedByMerge, prevEntry };
   } finally {
     syncingDays.delete(date);
   }
 }
 
 async function syncNow() {
-  if (state.syncing) { scheduleSync(1000); return; }
+  if (state.syncing) { state.syncQueued = true; return; }
   if (!state.dirty && !state.indexDirty) { setSyncStatus('ok'); return; }
   if (!navigator.onLine && !DEMO_MODE) { setSyncStatus('offline'); scheduleSync(15000); return; }
   state.syncing = true;
   setSyncStatus('syncing');
   try {
-    const changedByMerge = await syncDay(state.date);
+    const { changed, prevEntry } = await syncDay(state.date);
     state.retryDelay = 2000;
-    setSyncStatus('ok');
-    if (changedByMerge) renderEntryPreservingCaret();
+    setSyncStatus(state.dirty ? 'pending' : 'ok');
+    if (changed) renderEntryPreservingCaret(prevEntry);
     renderStreakChip();
     if (!$('#view-feed').hidden) renderFeed();
     if (!$('#view-calendar').hidden) renderCalendar();
@@ -445,6 +609,154 @@ async function syncNow() {
     state.retryDelay = Math.min(state.retryDelay * 2, 60000);
   } finally {
     state.syncing = false;
+    if (state.syncQueued) {
+      state.syncQueued = false;
+      if (state.dirty || state.indexDirty) scheduleSync(300);
+    }
+  }
+}
+
+/* ---------------- co-editing: polling + presence ---------------- */
+
+const POLL_MS = 3000;        // open-day entry poll cadence
+const INDEX_POLL_MS = 15000; // index (streak/feed) poll cadence
+
+/**
+ * Fold a freshly downloaded remote entry into the open day: three-way
+ * merge against base, local unsynced typing preserved, caret adjusted
+ * by the remote edit (renderEntryPreservingCaret), presence shown when
+ * the other author wrote. If the merge produced something Drive does
+ * not have yet (both typed), upload it promptly so both converge.
+ */
+function applyRemoteEntry(remote, revision) {
+  const date = state.date;
+  if (!remote || remote.date !== date) return false;
+  // Never yank text from under an IME composition; apply right after.
+  const composing = document.querySelector('.block-text[data-composing]');
+  if (composing) {
+    state.pendingRemote = { remote, revision };
+    return false;
+  }
+  const prevEntry = JSON.parse(JSON.stringify(stripTransient(state.entry)));
+  const activity = L.remoteActivity(state.base, remote, state.author);
+  const merged = L.mergeEntries(state.entry, remote, state.base);
+  const changed = !L.entriesEqual(merged, state.entry);
+  const needsUpload = !L.entriesEqual(merged, remote);
+  state.entry = merged;
+  state.base = JSON.parse(JSON.stringify(stripTransient(remote)));
+  if (revision !== undefined) state.entryRevisions[date] = revision;
+  state.dirty = needsUpload;
+  if (needsUpload && !state.dirtySince) state.dirtySince = now();
+  if (!needsUpload) state.dirtySince = 0;
+  if (date === L.todayISO() && L.entryHasContent(state.entry)) {
+    state.celebratedDate = date;
+  }
+  saveLocalEntry();
+  feedEntryCache.delete(date);
+  if (changed) renderEntryPreservingCaret(prevEntry);
+  if (activity) showPresence(activity);
+  renderStreakChip();
+  if (needsUpload) scheduleSync(300);
+  else if (!state.syncing) setSyncStatus('ok');
+  return changed;
+}
+
+const AUTHOR_VERB = { zak: 'כותב', yifat: 'כותבת' };
+
+/** Gentle "יפעת כותבת עכשיו…" line; fades by itself. */
+function showPresence(activity) {
+  const el = $('#presence');
+  const author = CONFIG.AUTHORS[activity.author];
+  if (!el || !author) return;
+  const ageMs = now() - (activity.updatedAt || 0);
+  el.innerHTML = authorAvatar(activity.author, 'small');
+  const span = document.createElement('span');
+  if (ageMs < 20000) {
+    span.textContent = author.name + ' ' +
+      (AUTHOR_VERB[activity.author] || 'כותב/ת') + ' עכשיו…';
+  } else if (ageMs < 120000) {
+    span.textContent = 'נערך לפני רגע על ידי ' + author.name;
+  } else {
+    span.textContent = 'נערך לפני ' + Math.round(ageMs / 60000) +
+      ' דקות על ידי ' + author.name;
+  }
+  el.appendChild(span);
+  el.hidden = false;
+  el.classList.remove('fading');
+  clearTimeout(state.presenceTimer);
+  state.presenceTimer = setTimeout(() => {
+    el.classList.add('fading');
+    state.presenceTimer = setTimeout(() => { el.hidden = true; }, 600);
+  }, 6000);
+}
+
+function pollDelay() {
+  return Math.min(POLL_MS * Math.pow(2, state.pollFailures), 60000);
+}
+
+function schedulePoll(delay) {
+  clearTimeout(state.pollTimer);
+  if (!state.started) return;
+  state.pollTimer = setTimeout(pollTick, delay === undefined ? pollDelay() : delay);
+}
+
+function startPolling() { schedulePoll(1000); }
+function stopPolling() { clearTimeout(state.pollTimer); state.pollTimer = null; }
+
+async function pollTick() {
+  // Battery/quota sanity: no polling hidden, offline, or before sign-in.
+  if (!state.started || document.hidden) return; // visibilitychange restarts
+  if (!navigator.onLine && !DEMO_MODE) { schedulePoll(15000); return; }
+  if (state.pollInFlight || state.syncing || syncingDays.has(state.date)) {
+    schedulePoll(1000);
+    return;
+  }
+  state.pollInFlight = true;
+  try {
+    // Open day, entry view only: cheap revision check, download on change.
+    if (!$('#view-entry').hidden && state.entry) {
+      const date = state.date;
+      const rev = await state.store.entryRevision(date);
+      if (date === state.date && rev !== state.entryRevisions[date]) {
+        if (rev === null) {
+          state.entryRevisions[date] = null;
+        } else {
+          const remote = await state.store.loadEntry(date, rev);
+          if (date === state.date && remote) {
+            applyRemoteEntry(remote, state.store.cachedEntryRevision(date));
+          }
+        }
+      }
+    }
+    // Index, less often: streak/feed freshness when the other writes.
+    if (now() - state.lastIndexPollAt >= INDEX_POLL_MS) {
+      state.lastIndexPollAt = now();
+      const rev = await state.store.indexRevision();
+      if (rev !== state.indexRevision) {
+        const remoteIndex = await state.store.loadIndex(rev);
+        state.indexRevision = state.store.cachedIndexRevision();
+        if (remoteIndex) {
+          const before = JSON.stringify(state.index);
+          state.index = L.mergeIndex(state.index, remoteIndex);
+          if (JSON.stringify(state.index) !== before) {
+            LS.set('index', state.index);
+            renderStreakChip();
+            const y = window.scrollY;
+            if (!$('#view-feed').hidden) renderFeed();
+            if (!$('#view-calendar').hidden) renderCalendar();
+            if (!$('#view-streak').hidden) renderStreak();
+            window.scrollTo(0, y);
+          }
+        }
+      }
+    }
+    state.pollFailures = 0;
+  } catch (err) {
+    console.warn('poll failed; backing off', err);
+    state.pollFailures = Math.min(state.pollFailures + 1, 5);
+  } finally {
+    state.pollInFlight = false;
+    schedulePoll();
   }
 }
 
@@ -501,27 +813,23 @@ async function openDay(date) {
   }
   state.base = LS.get('base:' + date, null);
   state.dirty = LS.get('dirty:' + date, false);
+  state.dirtySince = state.dirty ? now() : 0;
+  state.pendingRemote = null;
   renderEntry();
   setSyncStatus(state.dirty ? 'pending' : 'ok');
   if (state.dirty) scheduleSync(500);
+  schedulePoll(1500); // co-editing poll follows the open day
 
-  // Pull the Drive version in the background and merge.
+  // Pull the Drive version in the background and merge (same path as
+  // polling, so presence/caret handling are identical).
   try {
     const remote = await state.store.loadEntry(date);
-    if (state.date !== date || !remote) return;
-    const merged = L.mergeEntries(state.entry, remote, state.base);
-    const changed = JSON.stringify(stripTransient(merged)) !==
-                    JSON.stringify(stripTransient(state.entry));
-    state.entry = merged;
-    if (date === L.todayISO() && L.entryHasContent(state.entry)) {
-      state.celebratedDate = date;
+    if (state.date !== date) return;
+    if (remote) {
+      applyRemoteEntry(remote, state.store.cachedEntryRevision(date));
+    } else {
+      state.entryRevisions[date] = null;
     }
-    if (!state.dirty) {
-      state.base = JSON.parse(JSON.stringify(stripTransient(remote)));
-    }
-    saveLocalEntry();
-    if (changed) renderEntryPreservingCaret();
-    if (state.dirty) scheduleSync(500);
   } catch (err) {
     console.warn('could not load remote entry', err);
     if (!DEMO_MODE) setSyncStatus(navigator.onLine ? 'pending' : 'offline');
@@ -687,15 +995,51 @@ function dailyPrompt(iso) {
   return DAILY_PROMPTS[h % DAILY_PROMPTS.length];
 }
 
+function blockSignature(block) {
+  return JSON.stringify({
+    t: block.type, r: block.runs || null, f: block.fileId || null,
+    n: block.name || null, a: block.author, e: block.lastEditor,
+    c: block.conflictOf || null, u: !!block.uploading,
+  });
+}
+
 function renderBlocks() {
   ensureWritingBlock();
   const container = $('#blocks');
+  // Reuse unchanged DOM nodes: a remote edit arriving every few seconds
+  // must not rebuild the paragraph being typed in (focus, caret, photo
+  // <img> flicker). Only changed blocks/groups get fresh elements.
+  const reusable = new Map();
+  const reusableById = new Map();
+  container.querySelectorAll(':scope > .block').forEach((el) => {
+    if (el.dataset.signature) reusable.set(el.dataset.signature, el);
+    if (el.dataset.blockId) reusableById.set(el.dataset.blockId, el);
+  });
   container.textContent = '';
   // Photos collapse into one Waffle-style grid; empty paragraphs between
   // them are absorbed (see groupBlocks), the trailing writing area stays.
   L.groupBlocks(state.entry.blocks).forEach((group) => {
-    if (group.type === 'photos') container.appendChild(photoGroupElement(group.blocks));
-    else container.appendChild(blockElement(group.block));
+    let el, signature;
+    if (group.type === 'photos') {
+      signature = 'photos:' + group.blocks.map(blockSignature).join('|');
+      el = reusable.get(signature) || photoGroupElement(group.blocks);
+    } else {
+      signature = 'block:' + blockSignature(group.block);
+      el = reusable.get(signature);
+      if (!el && group.block.type === 'text') {
+        // Same paragraph, changed content (own typing or a remote edit):
+        // update the existing element in place so focus/keyboard survive.
+        const existing = reusableById.get(group.block.id);
+        const div = existing && existing.querySelector('.block-text');
+        if (div && !div.dataset.composing) {
+          fillRuns(div, group.block.runs);
+          el = existing;
+        }
+      }
+      if (!el) el = blockElement(group.block);
+    }
+    el.dataset.signature = signature;
+    container.appendChild(el);
   });
   // Placeholder only on the trailing empty writing area, not on every
   // empty paragraph.
@@ -841,28 +1185,66 @@ function wireLightbox() {
   }, { passive: true });
 }
 
-/** Re-render after a merge without losing the caret mid-sentence. */
-function renderEntryPreservingCaret() {
+/**
+ * Re-render after a merge without losing the caret/selection
+ * mid-sentence. When prevEntry is given (the local entry before the
+ * remote merge), offsets in the focused paragraph/title are shifted by
+ * the remote edit, so text Yifat inserted before the caret pushes the
+ * caret along instead of leaving it in the wrong word.
+ */
+function renderEntryPreservingCaret(prevEntry) {
   const active = document.activeElement;
   if (active && active.id === 'entry-title') {
     const { selectionStart, selectionEnd, value } = active;
     renderEntry(); // titleFocused guard keeps the in-progress value
-    active.focus();
-    try { active.setSelectionRange(selectionStart, selectionEnd); } catch {}
-    if (active.value !== value && active.dataset.date === state.date) {
-      active.value = value;
+    const shown = L.displayTitle(state.entry.title.text, state.date);
+    // If the field still shows the pre-merge title (no divergence the
+    // merge did not already account for), adopt the merged title and
+    // shift the selection by the remote change.
+    const prevShown = prevEntry
+      ? L.displayTitle(prevEntry.title.text, state.date) : value;
+    if (value === prevShown && shown !== value) {
+      active.value = shown;
+      active.focus();
+      try {
+        active.setSelectionRange(
+          L.adjustOffsetForEdit(value, shown, selectionStart),
+          L.adjustOffsetForEdit(value, shown, selectionEnd));
+      } catch {}
+    } else {
+      active.focus();
+      if (active.value !== value && active.dataset.date === state.date) {
+        active.value = value;
+      }
       try { active.setSelectionRange(selectionStart, selectionEnd); } catch {}
     }
     return;
   }
   const wrap = active && active.closest ? active.closest('.block') : null;
   const blockId = wrap ? wrap.dataset.blockId : null;
-  const offset = blockId ? caretOffset(active) : null;
+  const sel = blockId ? selectionOffsets(active) : null;
   renderEntry();
   if (blockId) {
     const el = document.querySelector(
       `.block[data-block-id="${CSS.escape(blockId)}"] .block-text`);
-    if (el) { el.focus(); setCaretOffset(el, offset); return; }
+    if (el) {
+      let { start, end } = sel;
+      const prevBlock = prevEntry &&
+        (prevEntry.blocks || []).find((b) => b.id === blockId);
+      const newBlock = findBlock(blockId);
+      if (prevBlock && newBlock && prevBlock.type === 'text' &&
+          newBlock.type === 'text') {
+        const oldText = L.runsToText(prevBlock.runs);
+        const newText = L.runsToText(newBlock.runs);
+        if (oldText !== newText) {
+          start = L.adjustOffsetForEdit(oldText, newText, start);
+          end = L.adjustOffsetForEdit(oldText, newText, end);
+        }
+      }
+      el.focus();
+      setSelectionOffsets(el, start, end);
+      return;
+    }
     // The block being edited vanished in the merge: land in the writing
     // area instead of dropping focus (and the keyboard) entirely.
     focusWritingArea();
@@ -885,6 +1267,48 @@ function caretOffset(el) {
   range.selectNodeContents(el);
   range.setEnd(sel.getRangeAt(0).endContainer, sel.getRangeAt(0).endOffset);
   return range.toString().length;
+}
+
+/** Selection start/end as plain-text offsets inside a block element. */
+function selectionOffsets(el) {
+  const sel = window.getSelection();
+  if (!sel.rangeCount) return { start: 0, end: 0 };
+  const r = sel.getRangeAt(0);
+  const before = (container, offset) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    range.setEnd(container, offset);
+    return range.toString().length;
+  };
+  return {
+    start: before(r.startContainer, r.startOffset),
+    end: before(r.endContainer, r.endOffset),
+  };
+}
+
+function setSelectionOffsets(el, start, end) {
+  const sel = window.getSelection();
+  const range = document.createRange();
+  const locate = (offset) => {
+    let remaining = offset;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (remaining <= node.length) return [node, remaining];
+      remaining -= node.length;
+    }
+    return null;
+  };
+  const s = locate(start), e = locate(end);
+  if (s && e) {
+    range.setStart(s[0], s[1]);
+    range.setEnd(e[0], e[1]);
+  } else {
+    range.selectNodeContents(el);
+    range.collapse(false);
+  }
+  sel.removeAllRanges();
+  sel.addRange(range);
 }
 
 function setCaretOffset(el, offset) {
@@ -992,6 +1416,13 @@ function wireEditor() {
   container.addEventListener('compositionend', (e) => {
     const div = e.target.closest('.block-text');
     if (div) delete div.dataset.composing;
+    if (state.pendingRemote) {
+      const { remote, revision } = state.pendingRemote;
+      state.pendingRemote = null;
+      // Local composition text is in state.entry by now (input events);
+      // merge the held-back remote version over it.
+      setTimeout(() => applyRemoteEntry(remote, revision), 0);
+    }
   });
 
   // Paste as plain text (no foreign formatting/colours sneaking in);
@@ -1146,9 +1577,11 @@ function wireEditor() {
  * then run one by one (gentler on flaky reception than parallel).
  */
 async function addPhotos(files) {
-  const blocks = files.map((file) => ({
+  const batchAt = now();
+  const blocks = files.map((file, i) => ({
     id: uid(), type: 'photo', author: state.author, lastEditor: state.author,
-    createdAt: now(), updatedAt: now(), fileId: null, name: file.name,
+    // +i keeps batch order deterministic in the co-editing merge.
+    createdAt: batchAt + i, updatedAt: batchAt + i, fileId: null, name: file.name,
     uploading: true, progress: 0, localPreview: URL.createObjectURL(file),
     _file: file,
   }));
@@ -1415,6 +1848,7 @@ function showView(name) {
   if (name === 'feed') renderFeed();
   if (name === 'calendar') renderCalendar();
   if (name === 'streak') renderStreak();
+  if (name === 'entry') schedulePoll(300); // catch up on Yifat's edits
   window.scrollTo(0, 0);
 }
 
@@ -1466,11 +1900,19 @@ function wireChrome() {
     if (e.key === 'ArrowLeft') { e.preventDefault(); openDay(L.addDays(state.date, 1)); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); openDay(L.addDays(state.date, -1)); }
   });
-  window.addEventListener('online', () => { if (state.dirty) scheduleSync(0); });
+  window.addEventListener('online', () => {
+    if (state.dirty) scheduleSync(0);
+    schedulePoll(300);
+  });
   window.addEventListener('offline', () => setSyncStatus('offline'));
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) saveLocalEntry();
-    else if (state.dirty) scheduleSync(0);
+    if (document.hidden) {
+      saveLocalEntry();
+      stopPolling(); // no battery/quota burn in the background
+    } else {
+      if (state.dirty) scheduleSync(0);
+      schedulePoll(300); // immediate catch-up when reopening the journal
+    }
   });
 }
 
@@ -1627,6 +2069,7 @@ function applyToken(token) {
 
 /** Sign out on this device: forget the token, revoke it with Google. */
 function signOut() {
+  stopPolling();
   const auth = LS.get('auth', null);
   LS.del('auth');
   LS.del('signedIn');
@@ -1676,10 +2119,13 @@ async function startApp() {
   wireLightbox();
   await openDay(L.todayISO());
   renderStreakChip();
+  startPolling();
 
   // Refresh the index from the store in the background.
   try {
     const remoteIndex = await state.store.loadIndex();
+    state.indexRevision = state.store.cachedIndexRevision();
+    state.lastIndexPollAt = now();
     if (remoteIndex) {
       state.index = L.mergeIndex(state.index, remoteIndex);
       LS.set('index', state.index);
