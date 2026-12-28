@@ -586,7 +586,8 @@ const state = {
   connState: DEMO_MODE ? 'drive' : 'searching', // searching|connecting|p2p|drive
   indexSyncTimer: null,
   // Diagnostics Zak can read back (mode + round-trip timings).
-  diag: { uploadMs: null, downloadMs: null, lastSyncMs: null },
+  diag: { uploadMs: null, downloadMs: null, lastSyncMs: null,
+    pickerOpenMs: null },
   // Remote caret + typing indicator.
   localCaret: null,
   remoteCaret: null,       // {author, caret, at}
@@ -955,6 +956,8 @@ function renderDiagnostics() {
     pollMs: pollDelay(),
     uploadMs: state.diag.uploadMs,
     downloadMs: state.diag.downloadMs,
+    pickerOpenMs: state.diag.pickerOpenMs !== null
+      ? state.diag.pickerOpenMs : LS.get('googlePhotosLastOpenMs', null),
     pickerError: LS.get('googlePhotosLastError', null),
   });
 }
@@ -1447,6 +1450,27 @@ function renderAnniversaryBanner() {
   }
 }
 
+let kidsCelebratedFor = null;
+function renderKidsBanner() {
+  const banner = $('#kids-banner');
+  const milestones = L.kidMilestones(state.date);
+  if (!milestones.length) { banner.hidden = true; return; }
+  banner.hidden = false;
+  banner.textContent = milestones.map((a) => a.isBirthDay
+    ? '🎉 ' + a.label
+    : a.isBirthday
+      ? '🎂 ' + a.kid.name + ' בן ' +
+        (a.years === 1 ? 'שנה' : a.years === 2 ? 'שנתיים' : a.years + ' שנים') +
+        ' היום! 🎂'
+      : '🧡 ' + a.label).join(' · ');
+  if (state.date === L.todayISO() && kidsCelebratedFor !== state.date &&
+      milestones.some((a) => a.isBirthday || a.isBirthDay)) {
+    kidsCelebratedFor = state.date;
+    confettiBurst();
+    if (navigator.vibrate) navigator.vibrate([60, 40, 60]);
+  }
+}
+
 function renderEntry() {
   const d = L.parseISODate(state.date);
   $('#entry-date-label').textContent =
@@ -1456,7 +1480,9 @@ function renderEntry() {
   $('#date-badge-dom').textContent = d.getDate();
   $('#date-picker').value = state.date;
   $('#entry-hebrew-date').textContent = L.formatHebrewDate(state.date);
+  $('#kids-ages').textContent = L.kidsAgeLine(state.date);
   renderAnniversaryBanner();
+  renderKidsBanner();
   const titleEl = $('#entry-title');
   // Auto-title: the Hebrew weekday is written into the field as its real
   // value, computed from the date — Zak never types it himself. It is
@@ -2580,7 +2606,10 @@ function photosOAuthError(resp) {
 function requestPhotosToken(opts = {}) {
   const existing = storedPhotosToken();
   if (existing && !opts.force) return Promise.resolve(existing);
-  if (!opts.interactive) {
+  if (!opts.interactive && !(opts.silent &&
+      LS.get('authPhotosGranted', false))) {
+    // Silent pre-warm is allowed only after a previous grant, and it
+    // always uses prompt:'' below — never an unprompted consent popup.
     const err = new Error('Photos token needs a user tap to renew');
     err.kind = 'needs_user_gesture';
     err.code = 'needs_user_gesture';
@@ -2639,7 +2668,8 @@ function requestPhotosToken(opts = {}) {
       };
       // Called synchronously from the click when GIS is preloaded.
       client.requestAccessToken({
-        prompt: grantedBefore && !opts.forceConsent ? '' : 'consent',
+        prompt: opts.silent || (grantedBefore && !opts.forceConsent)
+          ? '' : 'consent',
         hint: email || undefined,
         include_granted_scopes: true,
       });
@@ -2720,6 +2750,51 @@ function pickerFileFromBlob(blob, item, url, contentType) {
   return new File([blob], filename, { type });
 }
 
+/**
+ * Proper loading page in the reserved blank tab (Zak saw tiny text on
+ * black). Built with DOM + CSSOM styles — a <style> block would be
+ * blocked by the opener's CSP inherited by about:blank. Navigation
+ * later uses location.replace, so this page never blocks the picker.
+ */
+function writePickerLoadingPage(tab) {
+  const doc = tab.document;
+  doc.title = 'Google Photos';
+  doc.documentElement.lang = 'he';
+  doc.documentElement.dir = 'rtl';
+  const body = doc.body;
+  body.textContent = '';
+  body.style.cssText =
+    'font-family:system-ui,-apple-system,sans-serif;background:#141210;' +
+    'color:#f5efe6;display:grid;place-items:center;min-height:100vh;' +
+    'margin:0;text-align:center';
+  const wrap = doc.createElement('div');
+  wrap.style.cssText = 'display:grid;justify-items:center;gap:20px;padding:24px';
+  const spinner = doc.createElement('div');
+  spinner.style.cssText =
+    'width:54px;height:54px;border-radius:50%;' +
+    'border:5px solid rgba(245,166,35,.25);border-top-color:#f5a623';
+  if (spinner.animate) {
+    spinner.animate(
+      [{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }],
+      { duration: 800, iterations: Infinity });
+  }
+  const title = doc.createElement('div');
+  title.textContent = 'פותח את Google Photos…';
+  title.style.cssText = 'font-size:26px;font-weight:700;line-height:1.3';
+  const sub = doc.createElement('div');
+  sub.textContent = 'רגע אחד, טוען את בוחר התמונות';
+  sub.style.cssText = 'font-size:16px;color:#cbbfa9';
+  wrap.append(spinner, title, sub);
+  body.appendChild(wrap);
+}
+
+/** Pre-warm Photos token + Picker session (silent, granted only). */
+function prewarmGooglePhotos() {
+  if (DEMO_MODE || !state.started) return;
+  preloadPhotosAuth();
+  getGooglePhotosPicker().prewarm().catch(() => {});
+}
+
 function getGooglePhotosPicker() {
   if (googlePhotosPicker) return googlePhotosPicker;
   googlePhotosPicker = L.createGooglePhotosPicker({
@@ -2731,6 +2806,13 @@ function getGooglePhotosPicker() {
       clear: () => LS.del('googlePhotosPending'),
     },
     hasToken: () => !!storedPhotosToken(),
+    hasGranted: () => !!LS.get('authPhotosGranted', false),
+    autoPrewarm: true,
+    onPickerOpen: (ms) => {
+      state.diag.pickerOpenMs = ms;
+      LS.set('googlePhotosLastOpenMs', Math.round(ms));
+      renderDiagnostics();
+    },
     getToken: (opts) => requestPhotosToken(opts),
     invalidateToken: invalidatePhotosToken,
     api: photosApi,
@@ -2750,20 +2832,17 @@ function getGooglePhotosPicker() {
     openBlankTab: () => {
       const tab = window.open('about:blank', '_blank');
       if (tab) {
-        try {
-          tab.document.title = 'Google Photos';
-          tab.document.body.textContent = 'פותח את Google Photos…';
-          tab.document.body.style.cssText =
-            'font-family:system-ui;background:#141210;color:#f5efe6;' +
-            'display:grid;place-items:center;min-height:100vh;margin:0';
-        } catch (e) { /* blank tab is still usable without the label */ }
+        try { writePickerLoadingPage(tab); }
+        catch (e) { /* blank tab is still usable without the label */ }
       }
       return tab;
     },
     openTab: (url) => window.open(url, '_blank'),
     navigateTab: (tab, url) => {
       if (!tab || tab.closed) return false;
-      tab.location = url;
+      // replace(): the loading page must not stay in tab history.
+      try { tab.location.replace(url); }
+      catch (e) { tab.location = url; }
       return true;
     },
     navigateSameTab: (url) => { window.location.assign(url); },
@@ -2784,6 +2863,7 @@ async function pickFromGooglePhotos() {
     await getGooglePhotosPicker().start(state.date);
   } finally {
     btn.disabled = false;
+    prewarmGooglePhotos(); // next tap instant again
   }
 }
 
@@ -2870,7 +2950,9 @@ function renderFeed() {
         CONFIG.AUTHORS[id] ? `<span>${emoji}</span>` : '').join('') +
       ((s.readBy || []).length > 1 ? '<span>✓✓</span>' : '') +
       (L.anniversaryInfo(date)
-        ? `<span class="feed-anniversary">❤️ ${L.anniversaryInfo(date).count} חודשים</span>` : '');
+        ? `<span class="feed-anniversary">❤️ ${L.anniversaryInfo(date).count} חודשים</span>` : '') +
+      (L.kidsAgeLine(date)
+        ? `<span class="feed-kids">${escHtml(L.kidsAgeLine(date))}</span>` : '');
     card.addEventListener('click', () => { openDay(date); showView('entry'); });
     list.appendChild(card);
     if (feedObserver) feedObserver.observe(card);
@@ -2944,18 +3026,29 @@ function renderCalendar() {
     const summary = idx.entries[iso];
     const btn = document.createElement('button');
     const anniv = L.anniversaryInfo(iso);
+    const kidMiles = L.kidMilestones(iso);
+    const kidBirthday = kidMiles.some((a) => a.isBirthday || a.isBirthDay);
+    const kidWeek = !kidBirthday && kidMiles.length > 0;
     btn.className = 'cal-day' +
       (d.getMonth() !== m - 1 ? ' other-month' : '') +
       (iso === L.todayISO() ? ' today' : '') +
       (summary ? ' has-entry' : '') +
-      (anniv ? ' anniversary' : '');
-    if (anniv) {
-      btn.title = anniv.count + ' חודשים יחד ❤️ · ' + L.formatHebrewDate(iso);
+      (anniv ? ' anniversary' : '') +
+      (kidBirthday ? ' kid-birthday' : '') +
+      (kidWeek ? ' kid-week' : '');
+    const titleParts = [];
+    if (anniv) titleParts.push(anniv.count + ' חודשים יחד ❤️');
+    kidMiles.forEach((a) => titleParts.push(a.isBirthday
+      ? '🎂 ' + a.kid.name + ' בן ' + a.years : a.label));
+    if (titleParts.length) {
+      btn.title = titleParts.join(' · ') + ' · ' + L.formatHebrewDate(iso);
       btn.setAttribute('aria-label', btn.title);
     }
     let inner = `<span class="cal-dom">${d.getDate()}</span>` +
       `<span class="cal-hebrew">${L.hebrewDayNumeral(L.hebrewDate(iso).day)}</span>` +
-      (anniv ? '<span class="cal-heart">❤️</span>' : '');
+      (anniv ? '<span class="cal-heart">❤️</span>' : '') +
+      (kidBirthday ? '<span class="cal-cake">🎂</span>' : '') +
+      (kidWeek ? '<span class="cal-week-dot"></span>' : '');
     const cover = summary && (summary.cover || coverFromLocal(iso));
     if (cover) {
       btn.classList.add('has-thumb');
@@ -3017,6 +3110,18 @@ function renderStreak() {
             ' (עוד ' + next.daysRemaining + ' ימים)') +
         '</div>'
       : '');
+
+  $('#kids-card').innerHTML =
+    '<div class="kids-big">🧒 ' + escHtml(L.kidsAgeLine(todayIso)) + '</div>' +
+    L.KIDS.map((kid) => {
+      const nb = L.nextBirthday(kid, todayIso);
+      return '<div class="hint center">🎂 ' + escHtml(kid.fullName || kid.name) +
+        ' יהיה בן ' + (nb.turning === 1 ? 'שנה'
+          : nb.turning === 2 ? 'שנתיים' : nb.turning + ' שנים') + ' · ' +
+        dateFmt.format(L.parseISODate(nb.date)) +
+        (nb.daysRemaining === 0 ? ' · היום! 🎉'
+          : ' (עוד ' + nb.daysRemaining + ' ימים)') + '</div>';
+    }).join('');
 
   // Current week strip, Sunday..Saturday like the calendar above it.
   const today = L.todayISO();
@@ -3086,6 +3191,7 @@ function showView(name) {
   if (name === 'entry') {
     schedulePoll(300); // catch up on the other device's edits
     restartP2P();
+    prewarmGooglePhotos(); // instant Google Photos tap
   } else {
     stopP2P(); // direct channel only while the day is on screen
   }
@@ -3403,6 +3509,7 @@ async function startApp() {
   // this tab also resumes polling if the picker finished meanwhile.
   preloadPhotosAuth();
   resumeGooglePhotos({ interactive: false });
+  prewarmGooglePhotos();
   window.addEventListener('pageshow', () =>
     resumeGooglePhotos({ interactive: false }));
   document.addEventListener('visibilitychange', () => {

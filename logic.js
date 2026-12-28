@@ -902,6 +902,9 @@
       ' · בדיקה כל ' + formatDurationMs(d.pollMs) +
       ' · העלאה ' + formatDurationMs(d.uploadMs) +
       ' · הורדה ' + formatDurationMs(d.downloadMs);
+    if (d.pickerOpenMs !== null && d.pickerOpenMs !== undefined) {
+      out += ' · פתיחת Photos ' + formatDurationMs(d.pickerOpenMs);
+    }
     var pe = d.pickerError;
     if (pe && (pe.code || pe.kind || pe.message)) {
       out += ' · Google Photos: ' +
@@ -1724,6 +1727,8 @@
       mediaItemsSet: !!s.mediaItemsSet,
       pollIntervalMs: Math.max(1000, parseDurationMs(pc.pollInterval) || 3000),
       timeoutMs: parseDurationMs(pc.timeoutIn) || 10 * 60 * 1000,
+      expireAt: s.expireTime && isFinite(Date.parse(s.expireTime))
+        ? Date.parse(s.expireTime) : null,
     };
   }
 
@@ -1829,6 +1834,8 @@
     download_cors: 'הורדת התמונה מ־Google Photos נחסמה בדפדפן',
     download_failed: 'הורדת תמונה מ־Google Photos נכשלה',
     token_failed: 'קבלת הרשאת Google Photos נכשלה',
+    token_timeout: 'החיבור ל־Google Photos נתקע — נסו שוב',
+    session_create_timeout: 'פתיחת Google Photos נתקעה — נסו שוב',
     unauthorized: 'הרשאת Google Photos פגה — נסו שוב',
     needs_user_gesture: 'לחצו שוב על Google Photos כדי להמשיך את הבחירה',
     network: 'אין חיבור ל־Google Photos — נסו שוב כשיש קליטה',
@@ -1867,6 +1874,10 @@
         kind = 'api_not_enabled';
       } else if (/access_denied|consent_required|interaction_required|login_required/i.test(text)) {
         kind = 'consent_denied';
+      } else if (rawCode === 'token_timeout') {
+        kind = 'token_timeout';
+      } else if (rawCode === 'session_create_timeout') {
+        kind = 'session_create_timeout';
       } else if (rawCode === 'needs_user_gesture') {
         kind = 'needs_user_gesture';
       } else if (rawCode === 'picker_timeout' || st === 'polling-timeout') {
@@ -1944,14 +1955,55 @@
    * navigateTab(tab,url)->bool, navigateSameTab(url), toast,
    * onError(info,err), logError(info,err)
    */
+  var PICKER_TOKEN_TIMEOUT_MS = 8000;
+  var PICKER_SESSION_TIMEOUT_MS = 8000;
+  var PICKER_PREWARM_REFRESH_MS = 2 * 60 * 1000;
+
   function createGooglePhotosPicker(deps) {
     var active = null;
     var activeSessionId = null;
+    var prewarmed = null; // {session, createdAt, expireAt}
+    var prewarmPromise = null;
+    var prewarmCooldownUntil = 0;
 
     function nowMs() { return deps.now ? deps.now() : Date.now(); }
     function sleep(ms) {
       return deps.sleep ? deps.sleep(ms)
         : new Promise(function (r) { setTimeout(r, ms); });
+    }
+    function setTimer(fn, ms) {
+      return deps.setTimeout ? deps.setTimeout(fn, ms) : setTimeout(fn, ms);
+    }
+    function clearTimer(id) {
+      if (deps.clearTimeout) deps.clearTimeout(id); else clearTimeout(id);
+    }
+    /** Race a promise against a hard timeout with a specific error. */
+    function withTimeout(promise, ms, err) {
+      return new Promise(function (resolve, reject) {
+        var settled = false;
+        var id = setTimer(function () {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        }, ms);
+        Promise.resolve(promise).then(function (v) {
+          if (settled) return;
+          settled = true;
+          clearTimer(id);
+          resolve(v);
+        }, function (e) {
+          if (settled) return;
+          settled = true;
+          clearTimer(id);
+          reject(e);
+        });
+      });
+    }
+    function reportOpenMs(startedAt, cached) {
+      if (!deps.onPickerOpen) return;
+      try {
+        deps.onPickerOpen(Math.max(0, nowMs() - startedAt), !!cached);
+      } catch (e) { /* diagnostics only */ }
     }
     function pending() { return normalizePickerPending(deps.storage.get()); }
     function savePending(p) { deps.storage.set(p); }
@@ -1966,12 +2018,23 @@
       return info;
     }
 
-    function tokenFor(tokenRef, interactive, force, forceConsent) {
+    function tokenFor(tokenRef, interactive, force, forceConsent, silent) {
       if (tokenRef.token && !force) return Promise.resolve(tokenRef.token);
-      return Promise.resolve(deps.getToken({
+      var req = Promise.resolve(deps.getToken({
         force: !!force, interactive: !!interactive,
-        forceConsent: !!forceConsent,
-      })).then(function (token) {
+        forceConsent: !!forceConsent, silent: !!silent,
+      }));
+      // Hard timeout when no user decision is expected (cached grant /
+      // silent renewal). A first consent tap may legitimately take
+      // longer than 8s while Zak reads Google's screen — exempt it.
+      var expectNoDecision = silent || !interactive ||
+        (deps.hasGranted && deps.hasGranted());
+      if (expectNoDecision) {
+        req = withTimeout(req, PICKER_TOKEN_TIMEOUT_MS,
+          pickerFlowError('token_timeout', 'token_timeout', 'token',
+            'Photos token request timed out'));
+      }
+      return req.then(function (token) {
         if (!token) {
           throw pickerFlowError('token_failed', 'no_access_token', 'token',
             'Google did not return a Photos access token');
@@ -1992,15 +2055,16 @@
 
     /** Picker API call with exactly one fresh-token retry on 401 /
      * insufficient-scope 403 (forceConsent for the latter). */
-    function apiWithRetry(path, opts, tokenRef, interactive, stage) {
-      return tokenFor(tokenRef, interactive, false).then(function (token) {
-        return deps.api(path, opts || {}, token);
-      }).catch(function (err) {
+    function apiWithRetry(path, opts, tokenRef, interactive, stage, silent) {
+      return tokenFor(tokenRef, interactive, false, false, silent)
+        .then(function (token) {
+          return deps.api(path, opts || {}, token);
+        }).catch(function (err) {
         if (!isAuthRetryable(err)) throw err;
         if (deps.invalidateToken) deps.invalidateToken();
         tokenRef.token = null;
         return tokenFor(tokenRef, interactive, true,
-          err.status === 403).then(function (token) {
+          err.status === 403, silent).then(function (token) {
           return deps.api(path, opts || {}, token);
         });
       }).catch(function (err) {
@@ -2160,6 +2224,99 @@
       });
     }
 
+    /** Create + validate a Picker session, hard 8s timeout. A session
+     * that lands after the timeout is deleted quietly (no orphans). */
+    function createSession(tokenRef, interactive, silent) {
+      var timedOut = false;
+      var req = apiWithRetry('sessions', {
+        method: 'POST',
+        body: JSON.stringify({ pickingConfig: { maxItemCount: '50' } }),
+      }, tokenRef, interactive, 'create-session', silent);
+      req.then(function (raw) {
+        if (!timedOut) return;
+        var late = parsePickerSession(raw);
+        if (late) deleteSessionQuietly(late.id, tokenRef, false);
+      }, function () { /* the timeout error is the one reported */ });
+      return withTimeout(req, PICKER_SESSION_TIMEOUT_MS,
+        pickerFlowError('session_create_timeout', 'session_create_timeout',
+          'create-session', 'Picker session creation timed out'))
+        .catch(function (err) {
+          if (err && err.code === 'session_create_timeout') timedOut = true;
+          throw err;
+        })
+        .then(function (raw) {
+          var session = parsePickerSession(raw);
+          if (!session || !session.pickerUri) {
+            throw pickerFlowError('session_create_failed',
+              'no_picker_session', 'create-session',
+              'Google did not return a picker session');
+          }
+          if (!isValidPickerUri(session.pickerUri)) {
+            throw pickerFlowError('invalid_picker_uri', 'invalid_picker_uri',
+              'create-session', 'Unexpected pickerUri host');
+          }
+          return session;
+        });
+    }
+
+    function prewarmUsable(minLeftMs) {
+      return !!(prewarmed && prewarmed.expireAt - nowMs() > minLeftMs);
+    }
+    function takePrewarmed() {
+      var session = prewarmed.session;
+      prewarmed = null;
+      return session;
+    }
+
+    /**
+     * Pre-warm: silently (prompt:'' only, and only if the scope was
+     * already granted — never an unprompted popup) obtain a token and
+     * pre-create a Picker session, so the tap navigates instantly.
+     * Failures are silent (cooldown, no toast); the tap flow retries.
+     */
+    function prewarm() {
+      if (active || pending()) return Promise.resolve({ prewarmed: false });
+      if (prewarmPromise) return prewarmPromise;
+      if (prewarmUsable(PICKER_PREWARM_REFRESH_MS)) {
+        return Promise.resolve({ prewarmed: true, cached: true });
+      }
+      var granted = (deps.hasToken && deps.hasToken()) ||
+        (deps.hasGranted && deps.hasGranted());
+      if (!granted) return Promise.resolve({ prewarmed: false });
+      if (nowMs() < prewarmCooldownUntil) {
+        return Promise.resolve({ prewarmed: false, cooldown: true });
+      }
+      var tokenRef = { token: null };
+      var stale = prewarmed;
+      prewarmed = null;
+      prewarmPromise = createSession(tokenRef, false, true)
+        .then(function (session) {
+          var createdAt = nowMs();
+          prewarmed = {
+            session: session,
+            createdAt: createdAt,
+            expireAt: session.expireAt ||
+              (createdAt + Math.max(session.timeoutMs, 30 * 60 * 1000)),
+          };
+          if (stale && stale.session.id !== session.id) {
+            deleteSessionQuietly(stale.session.id, tokenRef, false);
+          }
+          return { prewarmed: true, cached: false };
+        })
+        .catch(function (err) {
+          prewarmCooldownUntil = nowMs() + 60000;
+          if (deps.logError) {
+            deps.logError(classifyPickerError(err), err);
+          }
+          return { prewarmed: false, error: classifyPickerError(err) };
+        })
+        .then(function (result) {
+          prewarmPromise = null;
+          return result;
+        });
+      return prewarmPromise;
+    }
+
     function navigateToPicker(p, tab) {
       var autocloseUrl = p.pickerUri.replace(/\/+$/, '') + '/autoclose';
       if (tab) {
@@ -2180,25 +2337,11 @@
       return 'same-tab';
     }
 
-    function runStart(date, tab) {
+    function runStart(date, tab, startedAt, cachedSession) {
       var tokenRef = { token: null };
       var navigated = false;
-      if (deps.toast) deps.toast('מתחבר ל־Google Photos…');
-      return tokenFor(tokenRef, true, false).then(function () {
-        return apiWithRetry('sessions', {
-          method: 'POST',
-          body: JSON.stringify({ pickingConfig: { maxItemCount: '50' } }),
-        }, tokenRef, true, 'create-session');
-      }).then(function (raw) {
-        var session = parsePickerSession(raw);
-        if (!session || !session.pickerUri) {
-          throw pickerFlowError('session_create_failed', 'no_picker_session',
-            'create-session', 'Google did not return a picker session');
-        }
-        if (!isValidPickerUri(session.pickerUri)) {
-          throw pickerFlowError('invalid_picker_uri', 'invalid_picker_uri',
-            'create-session', 'Unexpected pickerUri host');
-        }
+      var usedCached = !!cachedSession;
+      function launch(session) {
         var p = {
           sessionId: session.id,
           pickerUri: session.pickerUri,
@@ -2212,12 +2355,38 @@
         savePending(p); // before navigation: reload/discard can resume
         var where = navigateToPicker(p, tab);
         navigated = true;
+        reportOpenMs(startedAt || nowMs(), usedCached);
         if (where === 'same-tab') return { redirected: true, pending: p };
         if (deps.toast) {
           deps.toast('בחרו תמונות ב־Google Photos, ואז חזרו לכאן');
         }
         return importSession(p, tokenRef, true, session);
-      }).catch(function (err) {
+      }
+      var flow;
+      if (cachedSession) {
+        // Instant path: launch() runs synchronously in the click.
+        try { flow = Promise.resolve(launch(cachedSession)); }
+        catch (err) { flow = Promise.reject(err); }
+      } else {
+        if (deps.toast) deps.toast('מתחבר ל־Google Photos…');
+        var waitPrewarm = prewarmPromise
+          ? withTimeout(prewarmPromise, PICKER_SESSION_TIMEOUT_MS,
+              pickerFlowError('session_create_timeout',
+                'session_create_timeout', 'create-session',
+                'Pre-warmed Picker session timed out'))
+              .catch(function () { return null; })
+          : Promise.resolve(null);
+        flow = waitPrewarm.then(function () {
+          if (prewarmUsable(60000)) {
+            usedCached = true;
+            return launch(takePrewarmed());
+          }
+          return tokenFor(tokenRef, true, false).then(function () {
+            return createSession(tokenRef, true, false);
+          }).then(launch);
+        });
+      }
+      return flow.catch(function (err) {
         if (tab && !navigated) {
           try { tab.close(); } catch (e) { /* already gone */ }
         }
@@ -2229,6 +2398,13 @@
         }
         fail(err);
         return { error: info };
+      }).then(function (result) {
+        // Refresh the pre-warmed session after use so the next tap is
+        // instant too (app opts in; tests drive prewarm() explicitly).
+        if (usedCached && deps.autoPrewarm) {
+          setTimer(function () { prewarm(); }, 0);
+        }
+        return result;
       });
     }
 
@@ -2282,6 +2458,9 @@
     return {
       pending: pending,
       isActive: function () { return !!active; },
+      prewarm: prewarm,
+      hasPrewarmed: function () { return prewarmUsable(60000); },
+      clearPrewarm: function () { prewarmed = null; },
 
       /** Click entry point. Synchronous popup handling is deliberate. */
       start: function (date) {
@@ -2290,13 +2469,17 @@
         if (existing) {
           return this.resume({ interactive: true, reopen: true });
         }
-        // Cached token: reserve the picker tab inside the click.
-        // No token: leave the popup slot for GIS consent (see header).
+        var startedAt = nowMs();
+        var cached = prewarmUsable(60000) ? takePrewarmed() : null;
+        // Cached session/token (or pre-warm in flight): reserve the
+        // picker tab inside the click. No grant yet: leave the popup
+        // slot for GIS consent (see header).
         var tab = null;
-        if (deps.hasToken && deps.hasToken()) {
+        if (cached || prewarmPromise ||
+            (deps.hasToken && deps.hasToken())) {
           try { tab = deps.openBlankTab(); } catch (e) { tab = null; }
         }
-        return track(runStart(date, tab));
+        return track(runStart(date, tab, startedAt, cached));
       },
 
       /** Boot/pageshow/click resume of a persisted session. */
@@ -2322,6 +2505,90 @@
     };
   }
 
+
+
+  /* ---------------- kids' ages ----------------
+   * Gargir counted in years, Amri Yehuda in weeks (Zak, 2026-12-28).
+   * Ages are computed for the ENTRY's date, so old entries show the
+   * age then. Before birth a kid is simply not shown. */
+  var KIDS = [
+    { name: 'גרגיר', birth: '2025-04-07', unit: 'years' },
+    { name: 'אמרי', fullName: 'אמרי יהודה', birth: '2026-11-07',
+      unit: 'weeks' },
+  ];
+
+  function hebrewCount(n, one, two, many) {
+    if (n === 1) return one;
+    if (n === 2) return two;
+    return n + ' ' + many;
+  }
+
+  /** Age of one kid on an ISO date, or null before birth. */
+  function kidAge(kid, iso) {
+    var days = diffDays(kid.birth, iso);
+    if (days < 0) return null;
+    var b = parseISODate(kid.birth), d = parseISODate(iso);
+    var totalMonths = (d.getFullYear() - b.getFullYear()) * 12 +
+      (d.getMonth() - b.getMonth()) - (d.getDate() < b.getDate() ? 1 : 0);
+    var years = Math.floor(totalMonths / 12);
+    var months = totalMonths % 12;
+    var weeks = Math.floor(days / 7);
+    var isBirthday = days > 0 && d.getMonth() === b.getMonth() &&
+      d.getDate() === b.getDate();
+    var label;
+    if (days === 0) {
+      label = kid.name + ' נולד היום 🎉';
+    } else if (kid.unit === 'weeks') {
+      label = kid.name + ' בן ' + (days < 7
+        ? hebrewCount(days, 'יום', 'יומיים', 'ימים')
+        : hebrewCount(weeks, 'שבוע', 'שבועיים', 'שבועות'));
+    } else if (years === 0) {
+      label = kid.name + ' בן ' +
+        hebrewCount(totalMonths, 'חודש', 'חודשיים', 'חודשים');
+    } else {
+      label = kid.name + ' בן ' +
+        hebrewCount(years, 'שנה', 'שנתיים', 'שנים');
+      if (months === 1) label += ' וחודש';
+      else if (months === 2) label += ' וחודשיים';
+      else if (months > 2) label += ' ו־' + months + ' חודשים';
+    }
+    return {
+      kid: kid, days: days, weeks: weeks, years: years, months: months,
+      totalMonths: totalMonths, label: label,
+      isBirthDay: days === 0, isBirthday: isBirthday,
+      isExactWeek: days > 0 && days % 7 === 0,
+    };
+  }
+
+  /** All kids born by `iso`, with ages. */
+  function kidsAges(iso) {
+    return KIDS.map(function (k) { return kidAge(k, iso); })
+      .filter(Boolean);
+  }
+  function kidsAgeLine(iso) {
+    return kidsAges(iso).map(function (a) { return a.label; }).join(' · ');
+  }
+  /** Birthdays / birth day / exact-week milestones on `iso`. */
+  function kidMilestones(iso) {
+    return kidsAges(iso).filter(function (a) {
+      return a.isBirthDay || a.isBirthday ||
+        (a.kid.unit === 'weeks' && a.isExactWeek);
+    });
+  }
+  /** Next birthday of a kid on/after `iso`. */
+  function nextBirthday(kid, iso) {
+    var b = parseISODate(kid.birth), d = parseISODate(iso);
+    var year = d.getFullYear();
+    var candidate = toISODate(new Date(year, b.getMonth(), b.getDate(), 12));
+    if (diffDays(iso, candidate) < 0) {
+      year++;
+      candidate = toISODate(new Date(year, b.getMonth(), b.getDate(), 12));
+    }
+    return {
+      kid: kid, date: candidate, turning: year - b.getFullYear(),
+      daysRemaining: diffDays(iso, candidate),
+    };
+  }
 
   /* ---------------- Hebrew calendar + monthly anniversary ----------------
    * Zak & Yifat celebrate every 9th of the Hebrew month. Anchor given by
@@ -2527,6 +2794,9 @@
     classifyPickerError: classifyPickerError,
     normalizePickerPending: normalizePickerPending,
     createGooglePhotosPicker: createGooglePhotosPicker,
+    KIDS: KIDS, kidAge: kidAge, kidsAges: kidsAges,
+    kidsAgeLine: kidsAgeLine, kidMilestones: kidMilestones,
+    nextBirthday: nextBirthday,
     ANNIVERSARY: ANNIVERSARY,
     isHebrewLeapYear: isHebrewLeapYear,
     hebrewMonthsInYear: hebrewMonthsInYear,

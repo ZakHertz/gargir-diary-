@@ -694,3 +694,33 @@ body.lb-open { overflow: hidden; }
   position: absolute; top: 2px; inset-inline-end: 3px;
   font-size: 11px; line-height: 1; z-index: 1;
 }
+
+/* Kids' ages: Gargir in years, Amri in weeks */
+.kids-ages { font-size: 13.5px; color: #f5c26b; margin-top: 1px; font-weight: 600; }
+.kids-banner {
+  text-align: center; font-size: 17px; font-weight: 800; color: #fff;
+  border-radius: var(--radius); padding: 11px 14px; margin-bottom: 14px;
+  background: linear-gradient(135deg, #f5a623, #ec4899);
+  box-shadow: 0 6px 22px rgba(245, 166, 35, 0.3);
+}
+.kids-banner[hidden] { display: none; }
+.kids-card {
+  margin: 10px 0 4px; padding: 14px 16px; border-radius: var(--radius);
+  background: rgba(245, 166, 35, 0.1);
+  border: 1px solid rgba(245, 166, 35, 0.4);
+}
+.kids-big { text-align: center; font-size: 18px; font-weight: 800; margin-bottom: 4px; }
+.feed-kids { color: #f5c26b; }
+.cal-day.kid-birthday {
+  outline: 2px solid #f5a623; outline-offset: -2px;
+  background: rgba(245, 166, 35, 0.16);
+}
+.cal-cake {
+  position: absolute; bottom: 2px; inset-inline-end: 3px;
+  font-size: 11px; line-height: 1; z-index: 1;
+}
+.cal-week-dot {
+  position: absolute; bottom: 4px; inset-inline-end: 5px;
+  width: 6px; height: 6px; border-radius: 50%;
+  background: #f472b6; z-index: 1;
+}
