@@ -48,6 +48,54 @@
     return year + '-W' + pad(week);
   }
 
+  /* ---------------- titles ---------------- */
+
+  var WEEKDAYS_HE = ['יום ראשון', 'יום שני', 'יום שלישי', 'יום רביעי',
+                     'יום חמישי', 'יום שישי', 'שבת'];
+
+  /** Hebrew weekday name for a journal date, e.g. 'יום שני'. */
+  function weekdayTitle(iso) { return WEEKDAYS_HE[parseISODate(iso).getDay()]; }
+
+  /**
+   * Title to show for an entry: the manual title if one was written,
+   * otherwise the Hebrew weekday, derived from the date at display time.
+   * Deriving (instead of storing) means the auto-title can never cause a
+   * sync conflict, and clearing a manual title brings the weekday back.
+   */
+  function displayTitle(titleText, iso) {
+    var t = (titleText || '').trim();
+    return t || weekdayTitle(iso);
+  }
+
+  /* ---------------- photo grouping ---------------- */
+
+  /**
+   * Group consecutive photo blocks so they render as one Waffle-style
+   * grid. Text (and conflict copies) break a run. Data model unchanged:
+   * this is purely a rendering grouping.
+   * Returns [{type:'photos', blocks:[...]} | {type:'block', block}].
+   */
+  function groupBlocks(blocks) {
+    var groups = [];
+    (blocks || []).forEach(function (b) {
+      var last = groups[groups.length - 1];
+      if (b.type === 'photo' && !b.conflictOf) {
+        if (last && last.type === 'photos') last.blocks.push(b);
+        else groups.push({ type: 'photos', blocks: [b] });
+      } else {
+        groups.push({ type: 'block', block: b });
+      }
+    });
+    return groups;
+  }
+
+  /** Grid columns for a run of n photos (Waffle-like layout). */
+  function photoGridColumns(n) {
+    if (n <= 1) return 1;
+    if (n === 2 || n === 4) return 2;
+    return 3; // 3, 5, 6, 7+ : three columns, rows continue
+  }
+
   /* ---------------- streak ---------------- */
 
   /**
@@ -194,7 +242,7 @@
       authors.add(entry.title.author);
     }
     return {
-      title: (entry.title && entry.title.text) || '',
+      title: displayTitle(entry.title && entry.title.text, entry.date),
       authors: Array.from(authors).sort(),
       photoCount: photoCount,
       updatedAt: entry.updatedAt || 0,
@@ -370,6 +418,8 @@
     mergeEntries: mergeEntries,
     emptyIndex: emptyIndex, applyEntryToIndex: applyEntryToIndex,
     mergeIndex: mergeIndex,
+    weekdayTitle: weekdayTitle, displayTitle: displayTitle,
+    groupBlocks: groupBlocks, photoGridColumns: photoGridColumns,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

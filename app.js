@@ -77,7 +77,7 @@ function seedDemoIfNeeded() {
   LS.set('demo:seeded', true);
   let index = L.emptyIndex();
   const samples = [
-    ['יום רגיל וטוב', 'התחלנו את היום בקפה במרפסת.', 'ואני הוספתי את החלק הזה — ככה רואים מי כתב מה.'],
+    ['', 'התחלנו את היום בקפה במרפסת.', 'ואני הוספתי את החלק הזה — ככה רואים מי כתב מה.'],
     ['טיול קצר', 'יצאנו לטייל אחרי הצהריים.', 'היה אוויר נעים והילדים נרדמו בדרך חזרה.'],
     ['בית', 'סידרנו את הסלון סוף סוף.', 'ועכשיו הרבה יותר נעים לשבת כאן בערב.'],
     ['שישי', 'בישלנו יחד ארוחת ערב.', 'יצא טעים במיוחד.'],
@@ -93,6 +93,24 @@ function seedDemoIfNeeded() {
       createdAt: t, updatedAt: t,
       runs: [{ text: a + ' ', author: 'zak' }, { text: b, author: 'yifat' }],
     }];
+    if (i === samples.length - 2) {
+      // A run of photos, to show the Waffle-style grid in demo mode.
+      const hues = [32, 200, 130, 340, 265, 18];
+      hues.forEach((h, k) => {
+        const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600">' +
+          '<rect width="600" height="600" fill="hsl(' + h + ',45%,32%)"/>' +
+          '<circle cx="' + (150 + k * 60) + '" cy="240" r="90" fill="hsl(' + h + ',70%,55%)"/>' +
+          '<rect y="420" width="600" height="180" fill="hsl(' + h + ',40%,22%)"/></svg>';
+        const fileId = 'demo-seed-' + k;
+        LS.set('demo:photo:' + fileId,
+          'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg));
+        entry.blocks.push({
+          id: uid(), type: 'photo', author: k % 2 ? 'yifat' : 'zak',
+          lastEditor: k % 2 ? 'yifat' : 'zak',
+          createdAt: t, updatedAt: t, fileId, name: 'demo-' + k + '.svg',
+        });
+      });
+    }
     entry.updatedAt = t;
     LS.set('demo:entry:' + date, entry);
     index = L.applyEntryToIndex(index, entry);
@@ -121,6 +139,7 @@ function downscaleToDataUrl(file, maxDim, quality) {
 function stripTransient(entry) {
   const copy = JSON.parse(JSON.stringify(entry));
   copy.blocks = copy.blocks.filter((b) => !b.uploading);
+  copy.blocks.forEach((b) => delete b._file);
   return copy;
 }
 
@@ -468,11 +487,23 @@ async function openDay(date) {
 }
 
 function renderEntry() {
-  $('#entry-date-label').textContent = dateFmt.format(L.parseISODate(state.date));
+  const d = L.parseISODate(state.date);
+  $('#entry-date-label').textContent =
+    new Intl.DateTimeFormat('he-IL', { month: 'long', year: 'numeric' }).format(d);
+  $('#date-badge-dow').textContent =
+    new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(d).toUpperCase();
+  $('#date-badge-dom').textContent = d.getDate();
   $('#date-picker').value = state.date;
   const titleEl = $('#entry-title');
   if (titleEl.value !== state.entry.title.text) titleEl.value = state.entry.title.text;
-  titleEl.style.color = state.showColors && state.entry.title.author
+  // Auto-title: with no manual title the Hebrew weekday shows as the
+  // title (styled placeholder, derived at display time — never stored,
+  // so it cannot conflict on sync). Typing replaces it; clearing the
+  // field brings the weekday back.
+  titleEl.placeholder = L.weekdayTitle(state.date);
+  titleEl.classList.toggle('auto-title', !state.entry.title.text.trim());
+  titleEl.style.color = state.showColors && state.entry.title.author &&
+      state.entry.title.text.trim()
     ? CONFIG.AUTHORS[state.entry.title.author].color : '';
   document.body.classList.toggle('show-colors', state.showColors);
   $('#toggle-colors').setAttribute('aria-pressed', String(state.showColors));
@@ -480,9 +511,17 @@ function renderEntry() {
   renderBlocks();
 }
 
+/** Round initial-letter avatar in the author's colour. */
+function authorAvatar(id, cls) {
+  const a = CONFIG.AUTHORS[id];
+  if (!a) return '';
+  return `<span class="avatar ${cls || ''}" style="background:${a.color}" ` +
+    `title="${a.name}">${a.name[0]}</span>`;
+}
+
 function renderLegend() {
   const html = Object.entries(CONFIG.AUTHORS).map(([id, a]) =>
-    `<span><span class="dot" style="background:${a.color}"></span>${a.name}</span>`).join('');
+    `<span class="legend-author">${authorAvatar(id)}${a.name}</span>`).join('');
   $('#author-legend').innerHTML = html;
   $('#calendar-legend').innerHTML = html +
     '<span><span class="dot" style="background:#7cc4e8"></span>יום מוקפא ❄</span>';
@@ -503,21 +542,9 @@ function blockElement(block) {
   }
 
   if (block.type === 'photo') {
-    const img = document.createElement('img');
-    img.alt = block.name || 'תמונה';
-    img.loading = 'lazy';
-    wrap.appendChild(img);
-    if (block.uploading) {
-      const p = document.createElement('div');
-      p.className = 'photo-uploading';
-      p.textContent = 'מעלה תמונה… ' + (block.progress || 0) + '%';
-      wrap.appendChild(p);
-      if (block.localPreview) img.src = block.localPreview;
-    } else if (block.fileId) {
-      state.store.photoSrc(block)
-        .then((src) => { if (src) img.src = src; })
-        .catch(() => { img.alt = 'לא ניתן לטעון את התמונה כרגע'; });
-    }
+    // Photos normally render inside a grid (see photoGroupElement);
+    // blockElement is only reached for a lone/conflict photo.
+    wrap.appendChild(photoCell(block, [block]));
   } else {
     const div = document.createElement('div');
     div.className = 'block-text';
@@ -537,14 +564,18 @@ function blockElement(block) {
   let metaText = author ? author.name : '';
   if (editor && block.lastEditor !== block.author) metaText += ' · נערך על ידי ' + editor.name;
   const span = document.createElement('span');
-  span.textContent = metaText;
-  if (author) span.style.color = author.color;
+  span.innerHTML = (author ? authorAvatar(block.author) : '') ;
+  const nameSpan = document.createElement('span');
+  nameSpan.textContent = metaText;
+  if (author) nameSpan.style.color = author.color;
+  span.appendChild(nameSpan);
   const del = document.createElement('button');
   del.className = 'block-delete';
   del.textContent = 'מחק';
   del.title = 'מחיקת הפסקה';
   del.addEventListener('click', () => deleteBlock(block.id));
-  meta.append(span, del);
+  meta.append(span);
+  if (block.type !== 'photo') meta.appendChild(del);
   wrap.appendChild(meta);
   return wrap;
 }
@@ -562,7 +593,150 @@ function fillRuns(div, runs) {
 function renderBlocks() {
   const container = $('#blocks');
   container.textContent = '';
-  state.entry.blocks.forEach((b) => container.appendChild(blockElement(b)));
+  if (!state.entry.blocks.length) {
+    const empty = document.createElement('div');
+    empty.className = 'entry-empty';
+    empty.innerHTML = '<div class="entry-empty-icon">✎</div>' +
+      '<p>היום הזה עוד ריק.<br>כתבו משהו קטן, או הוסיפו תמונה — הרצף יודה לכם.</p>';
+    container.appendChild(empty);
+    return;
+  }
+  // Consecutive photos collapse into one Waffle-style grid.
+  L.groupBlocks(state.entry.blocks).forEach((group) => {
+    if (group.type === 'photos') container.appendChild(photoGroupElement(group.blocks));
+    else container.appendChild(blockElement(group.block));
+  });
+}
+
+/** One grid cell for a photo block. `siblings` = the day's photo run. */
+function photoCell(block, siblings) {
+  const cell = document.createElement('button');
+  cell.type = 'button';
+  cell.className = 'photo-cell';
+  cell.dataset.blockId = block.id;
+  cell.setAttribute('aria-label', block.name || 'תמונה');
+  const img = document.createElement('img');
+  img.alt = block.name || 'תמונה';
+  img.loading = 'lazy';
+  cell.appendChild(img);
+  if (block.uploading) {
+    if (block.localPreview) img.src = block.localPreview;
+    const p = document.createElement('span');
+    p.className = 'photo-progress';
+    p.textContent = 'מעלה… ' + (block.progress || 0) + '%';
+    cell.appendChild(p);
+  } else if (block.fileId) {
+    state.store.photoSrc(block)
+      .then((src) => { if (src) img.src = src; })
+      .catch(() => { cell.classList.add('photo-broken'); img.alt = 'לא ניתן לטעון כרגע'; });
+  }
+  const author = CONFIG.AUTHORS[block.author];
+  if (author) {
+    const chip = document.createElement('span');
+    chip.className = 'photo-author';
+    chip.style.background = author.color;
+    chip.textContent = author.name[0];
+    chip.title = 'הועלה על ידי ' + author.name;
+    cell.appendChild(chip);
+  }
+  cell.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openLightbox(siblings, siblings.indexOf(block));
+  });
+  return cell;
+}
+
+/** Waffle-style rounded photo grid for a run of consecutive photos. */
+function photoGroupElement(photos) {
+  const wrap = document.createElement('div');
+  wrap.className = 'block photo-group cols-' + L.photoGridColumns(photos.length) +
+    (photos.length === 1 ? ' single' : '');
+  photos.forEach((b) => wrap.appendChild(photoCell(b, photos)));
+  return wrap;
+}
+
+/* ---------------- lightbox ---------------- */
+
+const lightbox = { photos: [], index: 0 };
+
+async function openLightbox(photos, index) {
+  const viewable = (photos || []).filter((b) => b.fileId || b.localPreview);
+  if (!viewable.length) return;
+  lightbox.photos = viewable;
+  lightbox.index = Math.max(0, Math.min(index, viewable.length - 1));
+  $('#lightbox').hidden = false;
+  document.body.classList.add('lb-open');
+  await showLightboxPhoto();
+}
+
+function closeLightbox() {
+  $('#lightbox').hidden = true;
+  document.body.classList.remove('lb-open');
+  $('#lb-img').removeAttribute('src');
+}
+
+async function showLightboxPhoto() {
+  const block = lightbox.photos[lightbox.index];
+  if (!block) return;
+  const img = $('#lb-img');
+  img.alt = block.name || 'תמונה';
+  img.removeAttribute('src');
+  try {
+    img.src = block.localPreview || await state.store.photoSrc(block);
+  } catch { img.alt = 'לא ניתן לטעון את התמונה כרגע'; }
+  $('#lb-counter').textContent =
+    (lightbox.index + 1) + ' / ' + lightbox.photos.length;
+  const author = CONFIG.AUTHORS[block.author];
+  const chip = $('#lb-author');
+  chip.innerHTML = author
+    ? authorAvatar(block.author) + '<span>הועלה על ידי ' + author.name + '</span>' : '';
+  $('#lb-prev').hidden = lightbox.photos.length < 2;
+  $('#lb-next').hidden = lightbox.photos.length < 2;
+  // Preload neighbours so swiping feels instant.
+  [lightbox.index - 1, lightbox.index + 1].forEach((i) => {
+    const n = lightbox.photos[i];
+    if (n && n.fileId) state.store.photoSrc(n).catch(() => {});
+  });
+}
+
+function lightboxStep(delta) {
+  const n = lightbox.photos.length;
+  if (n < 2) return;
+  lightbox.index = (lightbox.index + delta + n) % n;
+  showLightboxPhoto();
+}
+
+function wireLightbox() {
+  $('#lb-close').addEventListener('click', closeLightbox);
+  $('#lightbox').addEventListener('click', (e) => {
+    if (e.target.id === 'lightbox') closeLightbox();
+  });
+  // RTL: "next" is to the left, like turning a Hebrew page.
+  $('#lb-next').addEventListener('click', () => lightboxStep(1));
+  $('#lb-prev').addEventListener('click', () => lightboxStep(-1));
+  $('#lb-delete').addEventListener('click', () => {
+    const block = lightbox.photos[lightbox.index];
+    if (!block) return;
+    closeLightbox();
+    deleteBlock(block.id); // asks for confirmation, tombstones, re-renders
+  });
+  document.addEventListener('keydown', (e) => {
+    if ($('#lightbox').hidden) return;
+    if (e.key === 'Escape') closeLightbox();
+    else if (e.key === 'ArrowLeft') lightboxStep(1);
+    else if (e.key === 'ArrowRight') lightboxStep(-1);
+  });
+  let touchX = null;
+  const lb = $('#lightbox');
+  lb.addEventListener('touchstart', (e) => { touchX = e.touches[0].clientX; },
+    { passive: true });
+  lb.addEventListener('touchend', (e) => {
+    if (touchX === null) return;
+    const dx = e.changedTouches[0].clientX - touchX;
+    touchX = null;
+    if (Math.abs(dx) < 48) return;
+    lightboxStep(dx < 0 ? 1 : -1); // swipe left = next
+  }, { passive: true });
 }
 
 /** Re-render after a merge without losing the caret mid-sentence. */
@@ -712,7 +886,9 @@ function wireEditor() {
   $('#entry-title').addEventListener('input', (e) => {
     state.entry.title = { text: e.target.value, author: state.author, updatedAt: now() };
     state.entry.updatedAt = now();
-    e.target.style.color = state.showColors ? CONFIG.AUTHORS[state.author].color : '';
+    e.target.style.color = state.showColors && e.target.value.trim()
+      ? CONFIG.AUTHORS[state.author].color : '';
+    e.target.classList.toggle('auto-title', !e.target.value.trim());
     markDirty();
   });
 
@@ -722,10 +898,10 @@ function wireEditor() {
   });
 
   $('#add-photo').addEventListener('click', () => $('#photo-input').click());
-  $('#photo-input').addEventListener('change', async (e) => {
+  $('#photo-input').addEventListener('change', (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
-    for (const file of files) await addPhoto(file);
+    if (files.length) addPhotos(files);
   });
 
   $('#toggle-colors').addEventListener('click', () => {
@@ -742,39 +918,52 @@ function wireEditor() {
   });
 }
 
-async function addPhoto(file) {
-  const block = {
+/**
+ * Add several photos at once: all placeholders are appended first as
+ * consecutive blocks, so they immediately group into one grid; uploads
+ * then run one by one (gentler on flaky reception than parallel).
+ */
+async function addPhotos(files) {
+  const blocks = files.map((file) => ({
     id: uid(), type: 'photo', author: state.author, lastEditor: state.author,
     createdAt: now(), updatedAt: now(), fileId: null, name: file.name,
     uploading: true, progress: 0, localPreview: URL.createObjectURL(file),
-  };
-  state.entry.blocks.push(block);
+    _file: file,
+  }));
+  state.entry.blocks.push(...blocks);
   state.entry.updatedAt = now();
   saveLocalEntry();
   renderBlocks();
-  try {
-    const { fileId, name } = await state.store.uploadPhoto(state.date, file, (pct) => {
-      block.progress = pct;
-      const el = document.querySelector(
-        `.block[data-block-id="${CSS.escape(block.id)}"] .photo-uploading`);
-      if (el) el.textContent = 'מעלה תמונה… ' + pct + '%';
-    });
-    block.fileId = fileId;
-    block.name = name;
-    delete block.uploading;
-    delete block.progress;
-    delete block.localPreview;
-    touchBlock(block);
-    markDirty();
-    renderBlocks();
-    toast('התמונה נוספה ✓');
-  } catch (err) {
-    console.warn('photo upload failed', err);
-    toast('העלאת התמונה נכשלה — נסו שוב כשיש קליטה');
-    state.entry.blocks = state.entry.blocks.filter((b) => b.id !== block.id);
+  let added = 0;
+  for (const block of blocks) {
+    const file = block._file;
+    delete block._file;
+    try {
+      const { fileId, name } = await state.store.uploadPhoto(state.date, file, (pct) => {
+        block.progress = pct;
+        const el = document.querySelector(
+          `.photo-cell[data-block-id="${CSS.escape(block.id)}"] .photo-progress`);
+        if (el) el.textContent = 'מעלה… ' + pct + '%';
+      });
+      block.fileId = fileId;
+      block.name = name;
+      delete block.uploading;
+      delete block.progress;
+      delete block.localPreview;
+      touchBlock(block);
+      added++;
+    } catch (err) {
+      console.warn('photo upload failed', err);
+      state.entry.blocks = state.entry.blocks.filter((b) => b.id !== block.id);
+    }
     saveLocalEntry();
     renderBlocks();
   }
+  if (added) {
+    markDirty();
+    toast(added === 1 ? 'התמונה נוספה ✓' : added + ' תמונות נוספו ✓');
+  }
+  if (added < files.length) toast('חלק מהתמונות לא עלו — נסו שוב כשיש קליטה');
 }
 
 /* =====================================================================
@@ -782,11 +971,12 @@ async function addPhoto(file) {
  * ===================================================================== */
 
 function authorDots(authors) {
-  return '<span class="author-dots">' + (authors || []).map((id) =>
-    CONFIG.AUTHORS[id]
-      ? `<span class="dot" style="background:${CONFIG.AUTHORS[id].color}"></span>` : ''
-  ).join('') + '</span>';
+  return '<span class="author-avatars">' +
+    (authors || []).map((id) => authorAvatar(id, 'small')).join('') + '</span>';
 }
+
+const feedEntryCache = new Map(); // date -> entry (for thumbnails/excerpts)
+let feedObserver = null;
 
 function renderFeed() {
   const idx = effectiveIndex();
@@ -794,28 +984,87 @@ function renderFeed() {
   const list = $('#feed-list');
   list.textContent = '';
   $('#feed-empty').hidden = dates.length > 0;
+  if (feedObserver) feedObserver.disconnect();
+  feedObserver = ('IntersectionObserver' in window)
+    ? new IntersectionObserver((hits) => {
+        hits.forEach((h) => {
+          if (h.isIntersecting) {
+            feedObserver.unobserve(h.target);
+            hydrateFeedItem(h.target);
+          }
+        });
+      }, { rootMargin: '400px' })
+    : null;
+
   dates.slice(0, state.feedShown).forEach((date) => {
     const s = idx.entries[date];
     const d = L.parseISODate(date);
-    const btn = document.createElement('button');
-    btn.className = 'feed-item';
-    btn.innerHTML =
-      `<span class="feed-date"><span class="dow"></span><br><span class="dom"></span></span>` +
-      `<span class="feed-main"><span class="feed-title"></span>` +
-      `<span class="feed-sub"></span></span>`;
-    btn.querySelector('.dow').textContent =
-      new Intl.DateTimeFormat('he-IL', { weekday: 'short' }).format(d);
-    btn.querySelector('.dom').textContent = d.getDate();
-    btn.querySelector('.feed-title').textContent =
-      s.title || dateFmt.format(d);
-    btn.querySelector('.feed-sub').innerHTML =
+    const card = document.createElement('article');
+    card.className = 'feed-item';
+    card.dataset.date = date;
+    card.innerHTML =
+      `<div class="feed-head">` +
+        `<span class="feed-date"><span class="dow"></span><span class="dom"></span></span>` +
+        `<span class="feed-main"><span class="feed-title"></span>` +
+        `<span class="feed-sub"></span></span>` +
+      `</div>` +
+      `<div class="feed-photos"></div>` +
+      `<p class="feed-excerpt" hidden></p>`;
+    card.querySelector('.dow').textContent =
+      new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(d).toUpperCase();
+    card.querySelector('.dom').textContent = d.getDate();
+    // Auto-title: weekday when no manual title was stored.
+    card.querySelector('.feed-title').textContent =
+      L.displayTitle(s.title, date);
+    card.querySelector('.feed-sub').innerHTML =
       authorDots(s.authors) +
       `<span>${monthFmt.format(d)}</span>` +
       (s.photoCount ? `<span>🖼 ${s.photoCount}</span>` : '');
-    btn.addEventListener('click', () => { openDay(date); showView('entry'); });
-    list.appendChild(btn);
+    card.addEventListener('click', () => { openDay(date); showView('entry'); });
+    list.appendChild(card);
+    if (feedObserver) feedObserver.observe(card);
+    else hydrateFeedItem(card);
   });
   $('#feed-more').hidden = dates.length <= state.feedShown;
+}
+
+/** Lazily load a feed day's entry to show its photo grid + text excerpt. */
+async function hydrateFeedItem(card) {
+  const date = card.dataset.date;
+  if (!date || card.dataset.hydrated) return;
+  card.dataset.hydrated = '1';
+  let entry = feedEntryCache.get(date) || LS.get('entry:' + date, null);
+  if (!entry) {
+    try { entry = await state.store.loadEntry(date); } catch { entry = null; }
+  }
+  if (!entry || !card.isConnected) return;
+  feedEntryCache.set(date, entry);
+
+  const photos = (entry.blocks || []).filter((b) => b.type === 'photo' && b.fileId);
+  if (photos.length) {
+    const shown = photos.slice(0, 6);
+    const grid = document.createElement('div');
+    grid.className = 'photo-group cols-' + L.photoGridColumns(shown.length) +
+      (shown.length === 1 ? ' single' : '');
+    shown.forEach((b, i) => {
+      const cell = photoCell(b, photos);
+      if (i === shown.length - 1 && photos.length > shown.length) {
+        const more = document.createElement('span');
+        more.className = 'photo-more';
+        more.textContent = '+' + (photos.length - shown.length);
+        cell.appendChild(more);
+      }
+      grid.appendChild(cell);
+    });
+    card.querySelector('.feed-photos').appendChild(grid);
+  }
+  const firstText = (entry.blocks || []).find(
+    (b) => b.type === 'text' && L.runsToText(b.runs).trim());
+  if (firstText) {
+    const ex = card.querySelector('.feed-excerpt');
+    ex.textContent = L.runsToText(firstText.runs).trim();
+    ex.hidden = false;
+  }
 }
 
 function renderCalendar() {
@@ -934,8 +1183,7 @@ function showView(name) {
 
 function renderAuthorChip() {
   const a = CONFIG.AUTHORS[state.author];
-  $('#author-chip').innerHTML =
-    `<span class="dot" style="background:${a.color}"></span>${a.name}`;
+  $('#author-chip').innerHTML = authorAvatar(state.author) + `<span>${a.name}</span>`;
   $('#author-chip').title = DEMO_MODE
     ? 'מצב הדגמה: לחיצה מחליפה כותב, כדי לראות את הצבעים'
     : 'הכותב הנוכחי (לפי חשבון ה־Google)';
@@ -1068,6 +1316,7 @@ async function startApp() {
   renderAuthorChip();
   wireEditor();
   wireChrome();
+  wireLightbox();
   await openDay(L.todayISO());
   renderStreakChip();
 

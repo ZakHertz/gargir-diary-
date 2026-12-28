@@ -24,7 +24,7 @@
   </div>
   <div class="top-actions">
     <span id="sync-status" class="sync-status" title="מצב סנכרון"></span>
-    <button id="streak-chip" class="chip" title="רצף">🔥 <span id="streak-count">–</span></button>
+    <button id="streak-chip" class="chip streak-pill" title="רצף"><span class="flame">🔥</span><span id="streak-count">–</span></button>
     <button id="author-chip" class="chip" title="מי כותב עכשיו"></button>
   </div>
 </header>
@@ -44,6 +44,10 @@
   <section id="view-entry" class="view">
     <div class="date-nav">
       <button id="prev-day" class="icon-btn" aria-label="יום קודם">›</button>
+      <div class="date-badge" aria-hidden="true">
+        <span id="date-badge-dow"></span>
+        <span id="date-badge-dom"></span>
+      </div>
       <div class="date-title">
         <div id="entry-date-label"></div>
         <input type="date" id="date-picker" aria-label="בחירת תאריך">
@@ -57,7 +61,7 @@
       <button id="toggle-colors" class="chip" aria-pressed="true">צבעי כותבים</button>
     </div>
 
-    <input id="entry-title" type="text" placeholder="כותרת" autocomplete="off">
+    <input id="entry-title" type="text" placeholder="" autocomplete="off" aria-label="כותרת הרשומה">
     <div id="blocks"></div>
 
     <div class="editor-actions">
@@ -116,6 +120,19 @@
 </nav>
 
 <div id="toast" hidden></div>
+
+<!-- Full-screen photo viewer -->
+<div id="lightbox" hidden role="dialog" aria-label="תצוגת תמונה">
+  <button id="lb-close" class="lb-btn lb-close" aria-label="סגירה">✕</button>
+  <div id="lb-counter" class="lb-counter"></div>
+  <img id="lb-img" alt="">
+  <button id="lb-prev" class="lb-btn lb-prev" aria-label="התמונה הקודמת">›</button>
+  <button id="lb-next" class="lb-btn lb-next" aria-label="התמונה הבאה">‹</button>
+  <div class="lb-footer">
+    <span id="lb-author" class="lb-author"></span>
+    <button id="lb-delete" class="lb-delete">מחק תמונה</button>
+  </div>
+</div>
 
 <script src="logic.js"></script>
 <script src="app.js"></script>

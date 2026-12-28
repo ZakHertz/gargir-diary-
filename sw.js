@@ -1,7 +1,7 @@
 /* Service worker: cache the app shell so the journal opens offline.
  * Journal data itself lives in localStorage + Drive, never in this cache.
  * Bump CACHE_VERSION whenever shell files change. */
-const CACHE_VERSION = 'zyj-shell-v1';
+const CACHE_VERSION = 'zyj-shell-v2';
 const SHELL = [
   '.',
   'index.html',
