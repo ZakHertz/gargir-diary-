@@ -338,6 +338,7 @@ function saveLocalEntry() {
 
 function markDirty() {
   state.dirty = true;
+  feedEntryCache.delete(state.date); // feed thumbs/excerpt must not go stale
   saveLocalEntry();          // keystroke is safe on-device right now
   setSyncStatus('pending');
   scheduleSync(2000);        // …and reaches Drive moments later
@@ -379,6 +380,8 @@ async function syncDay(date) {
     const isOpen = date === state.date;
     const local = isOpen ? state.entry : LS.get('entry:' + date, null);
     const base = isOpen ? state.base : LS.get('base:' + date, null);
+    const localUpdatedAt = local ? local.updatedAt : 0;
+    const localTitle = local ? local.title : null;
     if (!local) return false;
     // Merge with whatever is in Drive now (Yifat may have written meanwhile).
     const remote = await state.store.loadEntry(date);
@@ -387,13 +390,25 @@ async function syncDay(date) {
                            JSON.stringify(stripTransient(local));
     await state.store.saveEntry(merged);
     const newBase = JSON.parse(JSON.stringify(stripTransient(merged)));
-    LS.set('entry:' + date, merged);
+    // Did the user keep typing in this day while the sync was in flight?
+    // Then the newest keystrokes are not in what we just saved: stay dirty
+    // and sync again, instead of clearing the flag and losing them.
+    const editedDuringSync = isOpen && state.entry === local &&
+      local.updatedAt !== localUpdatedAt;
+    LS.set('entry:' + date, editedDuringSync ? local : merged);
     LS.set('base:' + date, newBase);
-    LS.set('dirty:' + date, false);
-    if (isOpen) {
+    LS.set('dirty:' + date, editedDuringSync);
+    // Only touch the open day if it is STILL the open day. A background
+    // sync of a day the user has since navigated away from must never
+    // clobber the newly opened day's state (found in testing 2026-12-28:
+    // write, quickly switch day, sync completes -> wrong entry in state).
+    const stillOpen = date === state.date && state.entry === local;
+    if (stillOpen) {
+      if (local.title !== localTitle) merged.title = local.title;
       state.entry = merged;
       state.base = newBase;
-      state.dirty = false;
+      state.dirty = editedDuringSync;
+      if (editedDuringSync) scheduleSync(500);
     }
     // Index: merge remote index (freezes, other days) with ours, apply day.
     const remoteIndex = await state.store.loadIndex();
@@ -402,7 +417,7 @@ async function syncDay(date) {
     await state.store.saveIndex(state.index);
     state.indexDirty = false;
     LS.set('index', state.index);
-    return isOpen && changedByMerge;
+    return stillOpen && changedByMerge;
   } finally {
     syncingDays.delete(date);
   }
@@ -1294,7 +1309,11 @@ function renderCalendar() {
   const startOffset = first.getDay(); // Sunday-first, like Waffle
   const grid = $('#calendar-grid');
   grid.textContent = '';
-  for (let i = 0; i < 42; i++) {
+  // Only the weeks this month actually spans (a fixed 42 left a whole
+  // row of next-month days dangling under most months).
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const cells = Math.ceil((startOffset + daysInMonth) / 7) * 7;
+  for (let i = 0; i < cells; i++) {
     const d = new Date(y, m - 1, 1 - startOffset + i);
     const iso = L.toISODate(d);
     const summary = idx.entries[iso];
@@ -1331,9 +1350,9 @@ function renderStreak() {
     : 'עוד לא נכתב היום. הרצף נשמר עד סוף היום.';
   renderStreakChip();
 
-  // Current week strip (Mon..Sun).
+  // Current week strip, Sunday..Saturday like the calendar above it.
   const today = L.todayISO();
-  const monday = L.addDays(today, -((L.parseISODate(today).getDay() + 6) % 7));
+  const monday = L.addDays(today, -L.parseISODate(today).getDay());
   const strip = $('#week-strip');
   strip.textContent = '';
   const freezes = new Set(idx.meta.freezes);
@@ -1343,7 +1362,7 @@ function renderStreak() {
     div.className = 'week-day' +
       (idx.entries[iso] ? ' covered' : freezes.has(iso) ? ' frozen' : '') +
       (iso === today ? ' today' : '');
-    div.innerHTML = `<div>${['ב׳','ג׳','ד׳','ה׳','ו׳','ש׳','א׳'][i]}</div>` +
+    div.innerHTML = `<div>${['א׳','ב׳','ג׳','ד׳','ה׳','ו׳','ש׳'][i]}</div>` +
       `<div class="dom">${L.parseISODate(iso).getDate()}</div>` +
       `<div>${idx.entries[iso] ? '✓' : freezes.has(iso) ? '❄' : ''}</div>`;
     strip.appendChild(div);
@@ -1647,6 +1666,7 @@ async function startApp() {
   $('#app').hidden = false;
   $('#tabbar').hidden = false;
   $('#demo-badge').hidden = !DEMO_MODE;
+  $('#streak-chip').hidden = false;
 
   await state.store.init && state.store.init();
   state.index = LS.get('index', null) || L.emptyIndex();

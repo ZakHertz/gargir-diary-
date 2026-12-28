@@ -438,3 +438,75 @@ body.lb-open { overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+/* ---------- visual audit fixes 2026-12-28 (iPhone 390px) ---------- */
+/* Top bar overflowed at 390px (brand + sync pill + streak + author).
+   On phones the brand icon alone carries the identity; the sync state
+   (the thing Zak must always see) keeps its full text. */
+@media (max-width: 520px) {
+  #topbar { padding: 9px 10px; gap: 6px; }
+  .brand > span:not(.badge) { display: none; }
+  .badge { display: none; }
+  .top-actions { gap: 6px; min-width: 0; }
+  .sync-status {
+    max-width: 38vw; overflow: hidden; text-overflow: ellipsis;
+  }
+  .chip { padding: 4px 10px; }
+}
+/* Empty pills on the sign-in screen looked broken: hide until populated. */
+.sync-status:empty, #author-chip:empty { display: none; }
+
+/* Date nav: title column must shrink instead of pushing buttons out. */
+.date-title { min-width: 0; }
+#entry-date-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#date-picker { width: 100%; max-width: 150px; min-width: 0; }
+#today-btn { flex: none; }
+
+/* Long manual titles: ellipsis in feed (span needs block) and editor. */
+.feed-title { display: block; }
+.feed-sub { flex-wrap: wrap; row-gap: 2px; }
+#entry-title { text-overflow: ellipsis; }
+#entry-title:focus { text-overflow: clip; }
+
+/* Paragraph author/delete row: collapsed until the paragraph is touched,
+   so writing reads as one continuous document on touch too (it used to
+   sit at 55% opacity under every paragraph, eating vertical space). */
+.block-meta {
+  max-height: 0; opacity: 0; overflow: hidden;
+  transition: max-height 0.18s ease, opacity 0.15s ease;
+}
+.block:focus-within .block-meta,
+.block:hover .block-meta,
+.block.conflict .block-meta { max-height: 30px; opacity: 1; }
+@media (hover: none) {
+  .block-meta { opacity: 0; }
+  .block:focus-within .block-meta,
+  .block.conflict .block-meta { opacity: 1; }
+}
+
+/* A lone photo in the feed must not dominate the card; in the entry a
+   tall portrait is capped a little lower so text stays in reach. */
+.feed-photos .photo-group.single .photo-cell { aspect-ratio: 16 / 10; }
+.feed-photos .photo-group.single .photo-cell img {
+  height: 100%; max-height: none; object-fit: cover;
+}
+.photo-group.single .photo-cell img { max-height: 62vh; }
+
+/* 7/10/13 photos: the orphan last cell becomes a wide banner instead of
+   a lonely square with two empty slots beside it. */
+.photo-group.cols-3 .photo-cell:last-child:nth-child(3n+1) {
+  grid-column: span 3; aspect-ratio: 21 / 9;
+}
+
+/* Lightbox chrome must not sit on top of the photo. */
+#lb-img { max-height: calc(100dvh - 132px); }
+
+/* Tab icons: one optical size/height for glyph + emoji alike. */
+.tab-icon {
+  height: 24px; display: flex; align-items: center; justify-content: center;
+  font-size: 19px;
+}
+
+/* Writing area a touch shorter so photo button + hint stay reachable. */
+#blocks { min-height: 30vh; }
+.feed-excerpt { line-clamp: 3; }
