@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#141210">
+<title>היומן של זאק ויפעת</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icons/icon.svg">
+<link rel="apple-touch-icon" href="icons/icon.svg">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="stylesheet" href="style.css">
+<!-- Google Identity Services (OAuth). Harmless in demo mode. -->
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+
+<header id="topbar">
+  <div class="brand">
+    <img src="icons/icon.svg" alt="" class="brand-icon">
+    <span>Zak &amp; Yifat</span>
+    <span id="demo-badge" class="badge" hidden>מצב הדגמה מקומי</span>
+  </div>
+  <div class="top-actions">
+    <span id="sync-status" class="sync-status" title="מצב סנכרון"></span>
+    <button id="streak-chip" class="chip" title="רצף">🔥 <span id="streak-count">–</span></button>
+    <button id="author-chip" class="chip" title="מי כותב עכשיו"></button>
+  </div>
+</header>
+
+<!-- Sign-in gate (Drive mode only) -->
+<section id="signin" hidden>
+  <img src="icons/icon.svg" alt="" class="signin-icon">
+  <h1>היומן של זאק ויפעת</h1>
+  <p>היומן נשמר ב־Google Drive שלך. כדי לכתוב, התחבר עם חשבון ה־Google שלך.</p>
+  <button id="signin-btn" class="primary-btn">התחבר עם Google</button>
+  <p class="hint">הטקסט נשמר קודם כל במכשיר, ומסונכרן ל־Drive ברקע — גם בלי קליטה שום דבר לא הולך לאיבוד.</p>
+</section>
+
+<main id="app" hidden>
+
+  <!-- ===== Entry editor ===== -->
+  <section id="view-entry" class="view">
+    <div class="date-nav">
+      <button id="prev-day" class="icon-btn" aria-label="יום קודם">›</button>
+      <div class="date-title">
+        <div id="entry-date-label"></div>
+        <input type="date" id="date-picker" aria-label="בחירת תאריך">
+      </div>
+      <button id="next-day" class="icon-btn" aria-label="יום הבא">‹</button>
+      <button id="today-btn" class="chip">היום</button>
+    </div>
+
+    <div class="editor-toolbar">
+      <div id="author-legend" class="legend"></div>
+      <button id="toggle-colors" class="chip" aria-pressed="true">צבעי כותבים</button>
+    </div>
+
+    <input id="entry-title" type="text" placeholder="כותרת" autocomplete="off">
+    <div id="blocks"></div>
+
+    <div class="editor-actions">
+      <button id="add-paragraph" class="action-btn">＋ פסקה</button>
+      <button id="add-photo" class="action-btn">🖼 תמונה</button>
+      <input type="file" id="photo-input" accept="image/*" multiple hidden>
+    </div>
+    <p class="hint center">אין כפתור שמירה — כל הקלדה נשמרת מיד במכשיר ומסונכרנת ל־Drive ברקע.</p>
+  </section>
+
+  <!-- ===== Feed ===== -->
+  <section id="view-feed" class="view" hidden>
+    <h2 class="view-title">רשומות</h2>
+    <div id="feed-list"></div>
+    <button id="feed-more" class="action-btn wide" hidden>עוד רשומות</button>
+    <p id="feed-empty" class="hint center" hidden>עוד אין רשומות. הרשומה הראשונה מחכה בלשונית ״היום״.</p>
+  </section>
+
+  <!-- ===== Calendar ===== -->
+  <section id="view-calendar" class="view" hidden>
+    <div class="date-nav">
+      <button id="prev-month" class="icon-btn" aria-label="חודש קודם">›</button>
+      <div id="calendar-title" class="calendar-title"></div>
+      <button id="next-month" class="icon-btn" aria-label="חודש הבא">‹</button>
+    </div>
+    <div class="calendar-weekdays">
+      <span>א׳</span><span>ב׳</span><span>ג׳</span><span>ד׳</span><span>ה׳</span><span>ו׳</span><span>ש׳</span>
+    </div>
+    <div id="calendar-grid" class="calendar-grid"></div>
+    <div id="calendar-legend" class="legend center"></div>
+  </section>
+
+  <!-- ===== Streak ===== -->
+  <section id="view-streak" class="view" hidden>
+    <h2 class="view-title">רצף</h2>
+    <div class="streak-card">
+      <div class="streak-flame">🔥</div>
+      <div class="streak-numbers">
+        <div><div class="streak-num" id="streak-current">–</div><div class="streak-label">רצף נוכחי (ימים)</div></div>
+        <div><div class="streak-num" id="streak-longest">–</div><div class="streak-label">הרצף הארוך ביותר</div></div>
+      </div>
+      <p id="streak-note" class="hint center"></p>
+      <div id="week-strip" class="week-strip"></div>
+      <button id="freeze-btn" class="primary-btn" hidden>הקפא את הרצף ליום אחד</button>
+      <p class="hint center">אפשר להקפיא פעם בשבוע, כמו ב־Waffle. יום מוקפא שומר על הרצף גם בלי רשומה.</p>
+    </div>
+  </section>
+
+</main>
+
+<nav id="tabbar" hidden>
+  <button data-view="entry" class="tab active"><span class="tab-icon">✎</span>היום</button>
+  <button data-view="feed" class="tab"><span class="tab-icon">▤</span>רשומות</button>
+  <button data-view="calendar" class="tab"><span class="tab-icon">▦</span>לוח שנה</button>
+  <button data-view="streak" class="tab"><span class="tab-icon">🔥</span>רצף</button>
+</nav>
+
+<div id="toast" hidden></div>
+
+<script src="logic.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

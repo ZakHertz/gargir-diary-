@@ -1,0 +1,1 @@
+{"background_color": "#141210", "description": "יומן זוגי יומי עם תמונות ורצף, נשמר ב-Google Drive שלכם", "dir": "rtl", "display": "standalone", "icons": [{"purpose": "any", "sizes": "any", "src": "icons/icon.svg", "type": "image/svg+xml"}], "lang": "he", "name": "היומן של זאק ויפעת", "scope": ".", "short_name": "היומן שלנו", "start_url": ".", "theme_color": "#141210"}
