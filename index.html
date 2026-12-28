@@ -157,23 +157,13 @@
     <div id="calendar-legend" class="legend center"></div>
   </section>
 
-  <!-- ===== Streak ===== -->
+  <!-- ===== Streak dashboard ===== -->
   <section id="view-streak" class="view" hidden>
-    <h2 class="view-title">רצף</h2>
-    <div class="streak-card">
-      <div class="streak-flame">🔥</div>
-      <div class="streak-numbers">
-        <div><div class="streak-num" id="streak-current">–</div><div class="streak-label">רצף נוכחי (ימים)</div></div>
-        <div><div class="streak-num" id="streak-longest">–</div><div class="streak-label">הרצף הארוך ביותר</div></div>
-      </div>
-      <p id="streak-note" class="hint center"></p>
-      <div id="anniversary-card" class="anniversary-card"></div>
-      <div id="kids-card" class="kids-card"></div>
-      <div id="week-strip" class="week-strip"></div>
-      <button id="freeze-btn" class="primary-btn" hidden>הקפא את הרצף ליום אחד</button>
-      <p class="hint center">אפשר להקפיא פעם בשבוע, כמו ב־Waffle. יום מוקפא שומר על הרצף גם בלי רשומה.</p>
-      <p id="sync-diagnostics" class="hint center diagnostics" dir="rtl"></p>
-    </div>
+    <h2 class="view-title">רצף 🔥</h2>
+    <!-- Filled by renderStreak(): hero flame + milestone ring,
+         heatmap, stat cards, authors, charts, records, family. -->
+    <div id="streak-dashboard"></div>
+    <p id="sync-diagnostics" class="hint center diagnostics" dir="rtl"></p>
   </section>
 
 </main>

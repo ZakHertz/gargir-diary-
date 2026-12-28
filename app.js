@@ -77,6 +77,191 @@ function revisionHash(obj) {
   return 'h' + h.toString(36) + ':' + s.length;
 }
 
+
+/* =====================================================================
+ * Persistent thumbnail cache (Zak: "למה כל פעם התמונות הקטנות
+ * נטענות מחדש?"). Root cause was: calendar/feed downloaded the
+ * FULL original photo every session and kept it only in an
+ * in-memory Map. Now thumbnails are downscaled once (~320px covers,
+ * ~720px entry grid) and persist in IndexedDB on this device, keyed
+ * by Drive fileId + size bucket, LRU-evicted under a byte cap.
+ * Revisiting calendar/feed/entry = zero network, instant decode.
+ * Cache never leaves the device; sign-out clears it.
+ * ===================================================================== */
+const ThumbCache = (() => {
+  const DB_NAME = 'zyj-thumbs';
+  const STORE = 'thumbs';
+  const CAP_BYTES = 150 * 1024 * 1024; // ~thousands of small thumbs
+  const CAP_COUNT = 6000;
+  const MEM_CAP = 400;                 // object URLs held in memory
+  const mem = new Map();               // key -> object URL (LRU order)
+  const inflight = new Map();          // key -> Promise<url>
+  let dbPromise = null;
+  let statsCache = null;               // {count, bytes} for diagnostics
+
+  function openDb() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve) => {
+      if (!window.indexedDB) { resolve(null); return; }
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE)) {
+          db.createObjectStore(STORE, { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    });
+    return dbPromise;
+  }
+
+  function tx(mode, fn) {
+    return openDb().then((db) => {
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const t = db.transaction(STORE, mode);
+          const store = t.objectStore(STORE);
+          const out = fn(store);
+          t.oncomplete = () => resolve(out && out._value);
+          t.onerror = () => resolve(null);
+          t.onabort = () => resolve(null);
+        } catch { resolve(null); }
+      });
+    });
+  }
+
+  async function idbGet(key) {
+    const rec = await tx('readonly', (store) => {
+      const box = {};
+      const req = store.get(key);
+      req.onsuccess = () => { box._value = req.result || null; };
+      return box;
+    });
+    if (rec && rec.blob) {
+      // Refresh LRU timestamp occasionally (not on every hit).
+      if (Date.now() - (rec.lastAccess || 0) > 86400000) {
+        rec.lastAccess = Date.now();
+        tx('readwrite', (store) => { store.put(rec); });
+      }
+      return rec;
+    }
+    return null;
+  }
+
+  async function idbPut(rec) {
+    await tx('readwrite', (store) => { store.put(rec); });
+    statsCache = null;
+    evictIfNeeded(rec.key).catch(() => {});
+  }
+
+  async function allMeta() {
+    const rows = await tx('readonly', (store) => {
+      const box = {};
+      const req = store.getAll();
+      req.onsuccess = () => { box._value = req.result || []; };
+      return box;
+    });
+    return (rows || []).map((r) => ({
+      key: r.key, size: r.size || (r.blob && r.blob.size) || 0,
+      lastAccess: r.lastAccess || 0,
+    }));
+  }
+
+  async function evictIfNeeded(keepKey) {
+    const meta = await allMeta();
+    const evict = L.planThumbEviction(meta, CAP_BYTES, CAP_COUNT, keepKey);
+    if (!evict.length) return;
+    await tx('readwrite', (store) => {
+      evict.forEach((k) => store.delete(k));
+    });
+    evict.forEach((k) => {
+      const url = mem.get(k);
+      if (url) { URL.revokeObjectURL(url); mem.delete(k); }
+    });
+    statsCache = null;
+  }
+
+  function memPut(key, url) {
+    if (mem.has(key)) mem.delete(key);
+    mem.set(key, url);
+    while (mem.size > MEM_CAP) {
+      const oldest = mem.keys().next().value;
+      if (oldest === key) break;
+      URL.revokeObjectURL(mem.get(oldest));
+      mem.delete(oldest);
+    }
+    return url;
+  }
+
+  /** Downscale an image blob to maxDim JPEG. Null when undecodable. */
+  async function downscaleBlob(blob, maxDim) {
+    try {
+      const bmp = await createImageBitmap(blob);
+      const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+      if (scale >= 1 && blob.size < 250 * 1024) return blob;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bmp.width * scale));
+      canvas.height = Math.max(1, Math.round(bmp.height * scale));
+      canvas.getContext('2d').drawImage(bmp, 0, 0,
+        canvas.width, canvas.height);
+      if (bmp.close) bmp.close();
+      return await new Promise((resolve) =>
+        canvas.toBlob(resolve, 'image/jpeg', 0.82));
+    } catch { return null; }
+  }
+
+  return {
+    /**
+     * Cache-first thumbnail URL. `fetchBlob` runs only on a miss and
+     * should return the smallest source available (Drive
+     * thumbnailLink or the original); we downscale + persist here.
+     */
+    async src(fileId, px, fetchBlob) {
+      const key = L.thumbCacheKey(fileId, px);
+      const hit = mem.get(key);
+      if (hit) { mem.delete(key); mem.set(key, hit); return hit; }
+      if (inflight.has(key)) return inflight.get(key);
+      const job = (async () => {
+        const rec = await idbGet(key);
+        if (rec) return memPut(key, URL.createObjectURL(rec.blob));
+        const blob = await fetchBlob();
+        if (!blob) return '';
+        const small = await downscaleBlob(blob, L.thumbSizeBucket(px));
+        const keep = small || blob;
+        const url = memPut(key, URL.createObjectURL(keep));
+        idbPut({ key, blob: keep, size: keep.size,
+          lastAccess: Date.now() }).catch(() => {});
+        return url;
+      })();
+      inflight.set(key, job);
+      try { return await job; }
+      finally { inflight.delete(key); }
+    },
+    /** Synchronous memory hit (instant paint, no await) or null. */
+    peek(fileId, px) {
+      return mem.get(L.thumbCacheKey(fileId, px)) || null;
+    },
+    async stats() {
+      if (statsCache) return statsCache;
+      const meta = await allMeta();
+      statsCache = {
+        count: meta.length,
+        bytes: meta.reduce((n, r) => n + r.size, 0),
+      };
+      return statsCache;
+    },
+    async clear() {
+      mem.forEach((url) => URL.revokeObjectURL(url));
+      mem.clear();
+      statsCache = null;
+      await tx('readwrite', (store) => { store.clear(); });
+    },
+  };
+})();
+
+
 class DemoStore {
   async init() { seedDemoIfNeeded(); }
   async loadIndex() { return LS.get('demo:index', null); }
@@ -103,6 +288,7 @@ class DemoStore {
     return { fileId, name: file.name };
   }
   async photoSrc(block) { return LS.get('demo:photo:' + block.fileId, ''); }
+  async thumbSrc(block) { return this.photoSrc(block); }
   async mediaSrc(block) { return this.photoSrc(block); }
   async uploadMedia(date, file) {
     // Demo voice notes live as data URLs (short clips only, localStorage).
@@ -581,13 +767,39 @@ class DriveStore {
     return { fileId: result.id, name: file.name };
   }
 
-  async photoSrc(block) {
+  async photoSrc(block, opts) {
+    // opts.thumb = display px: persistent downscaled cache, zero
+    // network on revisit. No opts = full original (lightbox/video).
+    if (opts && opts.thumb) return this.thumbSrc(block, opts.thumb);
     if (this.photoUrlCache.has(block.fileId)) return this.photoUrlCache.get(block.fileId);
     const res = await this.api(
       `https://www.googleapis.com/drive/v3/files/${block.fileId}?alt=media`);
     const url = URL.createObjectURL(await res.blob());
     this.photoUrlCache.set(block.fileId, url);
     return url;
+  }
+
+  /** Persistent thumbnail (IndexedDB): Drive's own thumbnailLink
+   *  first (small download), original+downscale as fallback. */
+  async thumbSrc(block, px) {
+    return ThumbCache.src(block.fileId, px || 320, async () => {
+      try {
+        const metaRes = await this.api(
+          `https://www.googleapis.com/drive/v3/files/${block.fileId}` +
+          '?fields=thumbnailLink');
+        const meta = await metaRes.json();
+        if (meta.thumbnailLink) {
+          const sized = meta.thumbnailLink.replace(/=s\d+$/, '=s' +
+            L.thumbSizeBucket(px || 320));
+          const r = await this.api(sized);
+          const blob = await r.blob();
+          if (blob && blob.size) return blob;
+        }
+      } catch { /* fall through to the original */ }
+      const res = await this.api(
+        `https://www.googleapis.com/drive/v3/files/${block.fileId}?alt=media`);
+      return res.blob();
+    });
   }
   async mediaSrc(block) { return this.photoSrc(block); }
 }
@@ -1187,6 +1399,12 @@ function renderDiagnostics() {
       ? state.diag.pickerOpenMs : LS.get('googlePhotosLastOpenMs', null),
     pickerError: LS.get('googlePhotosLastError', null),
   });
+  ThumbCache.stats().then((st) => {
+    if (st && st.count && el.isConnected) {
+      el.textContent += ' · מטמון תמונות: ' + st.count +
+        ' (' + (st.bytes / 1048576).toFixed(1) + 'MB)';
+    }
+  }).catch(() => {});
 }
 
 /* ---------------- remote caret ---------------- */
@@ -2007,6 +2225,17 @@ function renderBlocks() {
  *  Videos show their poster (converted Waffle videos carry one; uploads
  *  capture a first frame) with a play overlay — the video file itself
  *  is only downloaded when tapped, never for the grid. */
+
+/** Paint a thumbnail: synchronous memory hit first (no flicker on
+ *  revisit), persistent cache / network behind it. */
+function setThumb(img, fileId, px, onFail) {
+  const instant = ThumbCache.peek(fileId, px);
+  if (instant) { img.src = instant; return; }
+  state.store.photoSrc({ fileId }, { thumb: px })
+    .then((src) => { if (src && img.isConnected) img.src = src; })
+    .catch(() => { if (onFail) onFail(); });
+}
+
 function mediaCell(block, siblings) {
   const isVideo = block.type === 'video';
   const cell = document.createElement('button');
@@ -2018,6 +2247,7 @@ function mediaCell(block, siblings) {
   const img = document.createElement('img');
   img.alt = block.name || (isVideo ? 'סרטון' : 'תמונה');
   img.loading = 'lazy';
+  img.decoding = 'async';
   cell.appendChild(img);
   if (block.uploading) {
     const preview = block.localPosterPreview || block.localPreview;
@@ -2029,9 +2259,8 @@ function mediaCell(block, siblings) {
       (block.progress || 0) + '%';
     cell.appendChild(p);
   } else if (isVideo ? block.posterFileId : block.fileId) {
-    state.store.photoSrc({ fileId: isVideo ? block.posterFileId : block.fileId })
-      .then((src) => { if (src) img.src = src; })
-      .catch(() => { cell.classList.add('photo-broken'); img.alt = 'לא ניתן לטעון כרגע'; });
+    setThumb(img, isVideo ? block.posterFileId : block.fileId, 720,
+      () => { cell.classList.add('photo-broken'); img.alt = 'לא ניתן לטעון כרגע'; });
   } else if (isVideo) {
     cell.classList.add('video-no-poster');
   }
@@ -2188,7 +2417,7 @@ async function showLightboxPhoto() {
   if (isVideo) {
     video.hidden = false;
     if (block.posterFileId) {
-      state.store.photoSrc({ fileId: block.posterFileId })
+      state.store.photoSrc({ fileId: block.posterFileId }, { thumb: 720 })
         .then((src) => { if (src && !video.hidden) video.poster = src; })
         .catch(() => {});
     } else if (block.localPosterPreview) {
@@ -2202,7 +2431,14 @@ async function showLightboxPhoto() {
     } catch { toast('לא ניתן לטעון את הסרטון כרגע'); }
   } else {
     try {
-      img.src = block.localPreview || await state.store.photoSrc(block);
+      const instant = block.localPreview ||
+        ThumbCache.peek(block.fileId, 720);
+      if (instant) img.src = instant; // no blank flash
+      const full = block.localPreview ||
+        await state.store.photoSrc(block);
+      if (full && lightbox.photos[lightbox.index] === block) {
+        img.src = full;
+      }
     } catch { img.alt = 'לא ניתן לטעון את התמונה כרגע'; }
   }
   $('#lb-counter').textContent =
@@ -2220,7 +2456,7 @@ async function showLightboxPhoto() {
     const n = lightbox.photos[i];
     if (!n) return;
     const id = n.type === 'video' ? n.posterFileId : n.fileId;
-    if (id) state.store.photoSrc({ fileId: id }).catch(() => {});
+    if (id) state.store.photoSrc({ fileId: id }, { thumb: 720 }).catch(() => {});
   });
 }
 
@@ -3776,17 +4012,65 @@ async function hydrateFeedItem(card) {
   }
 }
 
-/* Calendar pager: only prev/current/next month panels exist in the
- * DOM (virtualized); the track follows the finger and a fast fling
- * flips several months with momentum. */
+/* Calendar pager — smoothness pass (Zak: "הדפדוף בלוח השנה לא חלק
+ * מספיק"). What was janky before: every fling step rebuilt 3 month
+ * panels (~126 cells, Intl Hebrew-date calls per cell, an
+ * effectiveIndex() localStorage scan per panel) inside setTimeout
+ * steps, and landing re-downloaded/re-decoded full-size cover
+ * photos. Now:
+ *  - one continuous rAF animation (easeOutQuint) over a pre-built
+ *    strip of month panels; transform: translate3d only, no layout
+ *    reads/writes inside the frame loop;
+ *  - panels are cached and reused (full panels keep their <img>
+ *    nodes, so thumbs never reload or re-decode);
+ *  - intermediate months are lite panels (dots only — no thumbs, no
+ *    Hebrew/anniversary computation) built once before the fling;
+ *  - drag follows the finger through rAF, not per pointermove;
+ *  - effectiveIndex() runs once per render, shared by all panels;
+ *  - Hebrew date/anniversary lookups are memoized per date. */
 const calPager = {
   animating: false,
   suppressClickUntil: 0,
   wheelAccum: 0,
   wheelTimer: null,
+  raf: 0,
+  panelCache: new Map(), // key -> {panel, title}
+  sig: '',
 };
 
+const hebrewMemo = new Map(); // iso -> {day, anniv}
+function hebrewMemoFor(iso) {
+  let v = hebrewMemo.get(iso);
+  if (!v) {
+    v = { day: L.hebrewDate(iso).day, anniv: L.anniversaryInfo(iso) };
+    if (hebrewMemo.size > 4000) hebrewMemo.clear();
+    hebrewMemo.set(iso, v);
+  }
+  return v;
+}
+
+/** Cheap signature of everything a calendar panel shows. */
+function calendarSig(idx) {
+  let maxUpdated = 0, count = 0;
+  for (const d in idx.entries) {
+    count++;
+    const u = idx.entries[d].updatedAt || 0;
+    if (u > maxUpdated) maxUpdated = u;
+  }
+  return count + ':' + maxUpdated + ':' +
+    (idx.meta.freezes || []).length + ':' + state.date + ':' +
+    L.todayISO();
+}
+
 function calendarPanel(monthStr, opts) {
+  const lite = !!(opts && opts.lite);
+  const key = monthStr + (lite ? '|lite' : '|full') + '|' + calPager.sig;
+  const cached = calPager.panelCache.get(key);
+  if (cached) {
+    calPager.panelCache.delete(key);
+    calPager.panelCache.set(key, cached); // LRU touch
+    return cached;
+  }
   const panel = document.createElement('div');
   panel.className = 'calendar-panel';
   const grid = document.createElement('div');
@@ -3797,69 +4081,107 @@ function calendarPanel(monthStr, opts) {
       if (now() < calPager.suppressClickUntil) return;
       openDay(iso); showView('entry');
     }, state.date, opts);
-  return { panel, title };
+  const out = { panel, title };
+  calPager.panelCache.set(key, out);
+  while (calPager.panelCache.size > 24) {
+    calPager.panelCache.delete(calPager.panelCache.keys().next().value);
+  }
+  return out;
 }
 
 function renderCalendar() {
   if (calPager.animating) return; // landing render refreshes everything
+  const idx = effectiveIndex();
+  calPager.sig = calendarSig(idx);
   const track = $('#calendar-track');
+  const width = track.parentElement.clientWidth;
   track.style.transition = 'none';
   track.textContent = '';
   [-1, 0, 1].forEach((delta) => {
     const { panel, title } = calendarPanel(
-      L.shiftMonthStr(state.calMonth, delta));
+      L.shiftMonthStr(state.calMonth, delta), { idx });
     if (delta === 0) $('#calendar-title').textContent = title + ' ▾';
     track.appendChild(panel);
   });
-  track.style.transform = 'translateX(-100%)';
+  track.style.transform = 'translate3d(' + (-width) + 'px,0,0)';
   renderLegend();
+  // Pre-build lite neighbours-of-neighbours while idle so the next
+  // fling starts with zero DOM construction.
+  const prebuild = () => {
+    [-2, 2].forEach((d) => calendarPanel(
+      L.shiftMonthStr(state.calMonth, d), { idx, lite: true }));
+  };
+  if (window.requestIdleCallback) requestIdleCallback(prebuild);
+  else setTimeout(prebuild, 300);
 }
 
-/** Flip delta months with a slide. Multi-month flings step through
- *  the intermediate months quickly (no thumbnails mid-flip, so it
- *  stays 60fps), decelerating into the landing month. */
-function flipCalendarMonths(delta) {
-  if (!delta || calPager.animating) return;
+/**
+ * Flip delta months as ONE continuous glide. The strip of panels is
+ * built before the first frame (lite in between, full at both ends);
+ * the frame loop only writes transform + occasionally the title.
+ * startPx carries the finger's drag offset into the fling so there
+ * is no jump on release.
+ */
+function flipCalendarMonths(delta, startPx) {
+  if (!delta) { renderCalendar(); return; }
+  if (calPager.animating) return;
+  const track = $('#calendar-track');
+  const width = track.parentElement.clientWidth;
+  if (!width || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    state.calMonth = L.shiftMonthStr(state.calMonth, delta);
+    renderCalendar();
+    return;
+  }
+  const idx = effectiveIndex();
+  calPager.sig = calendarSig(idx);
   const dir = delta > 0 ? 1 : -1;
   const steps = Math.abs(delta);
+  // Strip order is chronological; current month sits at index
+  // `origin` (0 when going forward, `steps` when going back).
+  const origin = dir > 0 ? 0 : steps;
+  const from = dir > 0 ? 0 : delta;
+  const to = dir > 0 ? delta : 0;
+  track.style.transition = 'none';
+  track.textContent = '';
+  const titles = [];
+  for (let d = from; d <= to; d++) {
+    const isEnd = d === 0 || d === delta;
+    const { panel, title } = calendarPanel(
+      L.shiftMonthStr(state.calMonth, d),
+      { idx, lite: !isEnd });
+    titles.push(title);
+    track.appendChild(panel);
+  }
+  const basePx = -origin * width;
+  const fromPx = basePx + (startPx || 0);
+  const toPx = basePx - delta * width;
+  track.style.transform = 'translate3d(' + fromPx + 'px,0,0)';
   calPager.animating = true;
-  let done = 0;
-  const stepOnce = () => {
-    const track = $('#calendar-track');
-    const width = track.parentElement.clientWidth;
-    const dur = steps === 1 ? 260
-      : Math.max(70, 200 - done * 22); // fast, easing out
-    track.style.transition =
-      'transform ' + dur + 'ms cubic-bezier(0.22,0.9,0.3,1)';
-    // dir>0 (next month) slides left, revealing the right panel.
-    track.style.transform =
-      'translateX(calc(-100% + ' + (-dir * width) + 'px))';
-    setTimeout(() => {
-      state.calMonth = L.shiftMonthStr(state.calMonth, dir);
-      done++;
-      if (done < steps) {
-        // Rebuild centered on the intermediate month, thumbnails off.
-        const t = $('#calendar-track');
-        t.style.transition = 'none';
-        t.textContent = '';
-        [-1, 0, 1].forEach((d) => {
-          const { panel, title } = calendarPanel(
-            L.shiftMonthStr(state.calMonth, d), { thumbs: false });
-          if (d === 0) $('#calendar-title').textContent = title + ' ▾';
-          t.appendChild(panel);
-        });
-        t.style.transform = 'translateX(-100%)';
-        renderLegend();
-        if (navigator.vibrate) navigator.vibrate(4); // month tick
-        requestAnimationFrame(stepOnce);
-      } else {
-        calPager.animating = false;
-        renderCalendar(); // full render with thumbnails on landing
-      }
-    }, dur);
+  const duration = L.calendarFlingDuration(delta);
+  const t0 = performance.now();
+  let lastCentered = 0;
+  const frame = (tNow) => {
+    const t = Math.min(1, (tNow - t0) / duration);
+    const px = fromPx + (toPx - fromPx) * L.easeOutQuint(t);
+    track.style.transform = 'translate3d(' + px.toFixed(2) + 'px,0,0)';
+    const centered = L.calendarCenteredDelta(px - basePx, width);
+    if (centered !== lastCentered) {
+      lastCentered = centered;
+      const title = titles[centered - from];
+      if (title) $('#calendar-title').textContent = title + ' ▾';
+      if (navigator.vibrate && steps > 1) navigator.vibrate(3);
+    }
+    if (t < 1) {
+      calPager.raf = requestAnimationFrame(frame);
+      return;
+    }
+    calPager.animating = false;
+    state.calMonth = L.shiftMonthStr(state.calMonth, delta);
+    renderCalendar(); // full panels (cached) + thumbs on landing
   };
-  requestAnimationFrame(stepOnce);
+  calPager.raf = requestAnimationFrame(frame);
 }
+
 
 /** Build one month grid (main calendar + jump-sheet mini calendar).
  *  Returns the title text. onPick(iso) handles a day tap. */
@@ -3867,7 +4189,8 @@ function buildCalendarGrid(grid, monthStr, onPick, selectedDate, opts) {
   const [y, m] = monthStr.split('-').map(Number);
   const title = monthFmt.format(new Date(y, m - 1, 1)) +
     ' · ' + L.hebrewMonthsLabel(y, m);
-  const idx = effectiveIndex();
+  const idx = (opts && opts.idx) || effectiveIndex();
+  const lite = !!(opts && opts.lite);
   const freezes = new Set(idx.meta.freezes);
   const first = new Date(y, m - 1, 1);
   const startOffset = first.getDay(); // Sunday-first, like Waffle
@@ -3881,8 +4204,10 @@ function buildCalendarGrid(grid, monthStr, onPick, selectedDate, opts) {
     const iso = L.toISODate(d);
     const summary = idx.entries[iso];
     const btn = document.createElement('button');
-    const anniv = L.anniversaryInfo(iso);
-    const kidMiles = L.kidMilestones(iso);
+    // Lite panels (mid-fling) skip Hebrew/anniversary/kid work —
+    // dots and day numbers only, so building them is ~free.
+    const anniv = lite ? null : hebrewMemoFor(iso).anniv;
+    const kidMiles = lite ? [] : L.kidMilestones(iso);
     const kidBirthday = kidMiles.some((a) => a.isBirthday || a.isBirthDay);
     const kidWeek = !kidBirthday && kidMiles.length > 0;
     btn.className = 'cal-day' +
@@ -3902,21 +4227,21 @@ function buildCalendarGrid(grid, monthStr, onPick, selectedDate, opts) {
       btn.setAttribute('aria-label', btn.title);
     }
     let inner = `<span class="cal-dom">${d.getDate()}</span>` +
-      `<span class="cal-hebrew">${L.hebrewDayNumeral(L.hebrewDate(iso).day)}</span>` +
+      (lite ? '' : `<span class="cal-hebrew">${L.hebrewDayNumeral(hebrewMemoFor(iso).day)}</span>`) +
       (anniv ? '<span class="cal-heart">❤️<span class="cal-anniv-count">' +
         anniv.count + '</span></span>' : '') +
       (kidBirthday ? '<span class="cal-cake">🎂</span>' : '') +
       (kidWeek ? '<span class="cal-week-dot"></span>' : '');
     const cover = summary && (summary.cover || coverFromLocal(iso));
-    if (cover && !(opts && opts.thumbs === false)) {
+    if (cover && !lite && !(opts && opts.thumbs === false)) {
       btn.classList.add('has-thumb');
       const img = document.createElement('img');
       img.className = 'cal-thumb';
       img.alt = '';
       img.loading = 'lazy';
-      state.store.photoSrc({ fileId: cover })
-        .then((src) => { if (src && btn.isConnected) img.src = src; })
-        .catch(() => btn.classList.remove('has-thumb'));
+  img.decoding = 'async';
+      setThumb(img, cover, 320,
+        () => btn.classList.remove('has-thumb'));
       btn.appendChild(img);
     }
     if (summary) {
@@ -3947,78 +4272,382 @@ function coverFromLocal(date) {
   return video ? video.posterFileId : null;
 }
 
+/* Streak dashboard (Zak: more content, statistics, satisfying).
+ * Everything is computed on-device from index + search-index via
+ * L.journalStats / L.heatmapModel — no extra Drive fetches. */
+let heatYear = null; // selected heatmap year (null = current year)
+
+function fmtNum(n) { return Math.round(n || 0).toLocaleString('he-IL'); }
+function fmtDateHe(iso) {
+  return iso ? dateFmt.format(L.parseISODate(iso)) : '';
+}
+function fmtMonthHe(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return monthFmt.format(new Date(y, m - 1, 1));
+}
+
+/** Animated counter: counts up when the dashboard opens. */
+function animateCounters(root) {
+  const els = root.querySelectorAll('[data-count]');
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    els.forEach((el) => {
+      el.textContent = fmtNum(Number(el.dataset.count));
+    });
+    return;
+  }
+  const t0 = performance.now(), dur = 900;
+  const tick = (tNow) => {
+    const t = Math.min(1, (tNow - t0) / dur);
+    const e = L.easeOutQuint(t);
+    els.forEach((el) => {
+      el.textContent = fmtNum(Number(el.dataset.count) * e);
+    });
+    if (t < 1) requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+
+function statCard(icon, value, label, sub, countTo) {
+  return '<div class="stat-card"><div class="stat-icon">' + icon +
+    '</div><div class="stat-value"' +
+    (countTo != null ? ' data-count="' + countTo + '"' : '') + '>' +
+    value + '</div><div class="stat-label">' + label + '</div>' +
+    (sub ? '<div class="stat-sub">' + sub + '</div>' : '') + '</div>';
+}
+
+function recordRow(icon, label, date, detail) {
+  if (!date) return '';
+  return '<button type="button" class="record-row" data-goto="' + date +
+    '"><span class="record-icon">' + icon + '</span>' +
+    '<span class="record-main"><span class="record-label">' + label +
+    '</span><span class="record-date">' + fmtDateHe(date) +
+    (detail ? ' · ' + detail : '') + '</span></span>' +
+    '<span class="record-arrow">‹</span></button>';
+}
+
+function renderHeatmap(idx, stats) {
+  const today = stats.today;
+  const years = stats.years.length ? stats.years
+    : [Number(today.slice(0, 4))];
+  if (!heatYear || !years.includes(heatYear)) {
+    heatYear = years[years.length - 1];
+  }
+  const model = L.heatmapModel(idx, state.searchIndex, heatYear, today);
+  const monthNames = ['ינו׳', 'פבר׳', 'מרץ', 'אפר׳', 'מאי', 'יוני',
+    'יולי', 'אוג׳', 'ספט׳', 'אוק׳', 'נוב׳', 'דצמ׳'];
+  const labels = model.monthLabels.map((l) =>
+    '<span class="heat-month" style="grid-column:' + (l.week + 1) +
+    '">' + monthNames[l.month] + '</span>').join('');
+  const cells = [];
+  model.weeks.forEach((col) => {
+    col.forEach((c) => {
+      if (!c.inYear) {
+        cells.push('<span class="heat-cell heat-out"></span>');
+        return;
+      }
+      const title = fmtDateHe(c.date) +
+        (c.level ? ' · ' + c.photos + ' תמונות' +
+          (c.words ? ' · ' + fmtNum(c.words) + ' מילים' : '')
+          : c.frozen ? ' · יום מוקפא ❄' : ' · אין רשומה') +
+        (c.anniversary ? ' · ❤️ ' + c.anniversary + ' חודשים יחד' : '');
+      cells.push('<button type="button" class="heat-cell heat-' +
+        c.level + (c.frozen && !c.level ? ' heat-frozen' : '') +
+        (c.future ? ' heat-future' : '') +
+        (c.date === today ? ' heat-today' : '') +
+        (c.anniversary ? ' heat-anniv' : '') +
+        '" data-goto="' + c.date + '" title="' + escHtml(title) +
+        '" aria-label="' + escHtml(title) + '"></button>');
+    });
+  });
+  return '<div class="dash-card">' +
+    '<div class="dash-head"><h3>🗓️ השנה במבט אחד</h3>' +
+    '<div class="heat-years">' + years.map((y) =>
+      '<button type="button" class="heat-year' +
+      (y === heatYear ? ' active' : '') + '" data-heat-year="' + y +
+      '">' + y + '</button>').join('') + '</div></div>' +
+    '<div class="heat-scroll" dir="ltr"><div class="heat-wrap">' +
+    '<div class="heat-months" style="grid-template-columns:repeat(' +
+    model.weeks.length + ',11px)">' + labels + '</div>' +
+    '<div class="heat-grid" style="grid-template-columns:repeat(' +
+    model.weeks.length + ',11px)">' + cells.join('') + '</div>' +
+    '</div></div>' +
+    '<div class="heat-legend"><span>פחות</span>' +
+    [0, 1, 2, 3, 4].map((l) =>
+      '<span class="heat-cell heat-' + l + '"></span>').join('') +
+    '<span>יותר</span><span class="heat-legend-note">' +
+    fmtNum(model.daysWritten) + ' ימים נכתבו ב־' + heatYear +
+    ' · לחיצה על יום פותחת אותו</span></div></div>';
+}
+
 function renderStreak() {
   renderDiagnostics();
   const idx = effectiveIndex();
-  const s = streakInfo();
-  $('#streak-current').textContent = s.current;
-  $('#streak-longest').textContent = s.longest.toLocaleString('he-IL');
-  $('#streak-note').textContent = s.todayCovered
-    ? 'היום כבר כתוב — הרצף בטוח ✓'
-    : 'עוד לא נכתב היום. הרצף נשמר עד סוף היום.';
-  renderStreakChip();
-  const todayIso = L.todayISO();
-  const next = L.nextAnniversary(todayIso);
-  $('#anniversary-card').innerHTML =
-    '<div class="anniversary-big">❤️ יחד כבר ' +
-    L.monthsTogether(todayIso) + ' חודשים</div>' +
-    (next
-      ? '<div class="hint center">' +
-        (next.daysRemaining === 0
-          ? 'היום חוגגים ' + next.count + ' חודשים! 🎉'
-          : 'החגיגה הבאה: ' + next.count + ' חודשים · ' +
-            L.formatHebrewDate(next.date) + ' · ' +
-            dateFmt.format(L.parseISODate(next.date)) +
-            ' (עוד ' + next.daysRemaining + ' ימים)') +
-        '</div>'
-      : '');
-
-  $('#kids-card').innerHTML =
-    '<div class="kids-big">🧒 ' + escHtml(L.kidsAgeLine(todayIso)) + '</div>' +
-    L.KIDS.map((kid) => {
-      const nb = L.nextBirthday(kid, todayIso);
-      return '<div class="hint center">🎂 ' + escHtml(kid.fullName || kid.name) +
-        ' יהיה בן ' + (nb.turning === 1 ? 'שנה'
-          : nb.turning === 2 ? 'שנתיים' : nb.turning + ' שנים') + ' · ' +
-        dateFmt.format(L.parseISODate(nb.date)) +
-        (nb.daysRemaining === 0 ? ' · היום! 🎉'
-          : ' (עוד ' + nb.daysRemaining + ' ימים)') + '</div>';
-    }).join('');
-
-  // Current week strip, Sunday..Saturday like the calendar above it.
   const today = L.todayISO();
-  const monday = L.addDays(today, -L.parseISODate(today).getDay());
-  const strip = $('#week-strip');
-  strip.textContent = '';
-  const freezes = new Set(idx.meta.freezes);
-  for (let i = 0; i < 7; i++) {
-    const iso = L.addDays(monday, i);
-    const div = document.createElement('div');
-    div.className = 'week-day' +
-      (idx.entries[iso] ? ' covered' : freezes.has(iso) ? ' frozen' : '') +
-      (iso === today ? ' today' : '');
-    div.innerHTML = `<div>${['א׳','ב׳','ג׳','ד׳','ה׳','ו׳','ש׳'][i]}</div>` +
-      `<div class="dom">${L.parseISODate(iso).getDate()}</div>` +
-      `<div>${idx.entries[iso] ? '✓' : freezes.has(iso) ? '❄' : ''}</div>`;
-    strip.appendChild(div);
-  }
+  const stats = L.journalStats(idx, state.searchIndex, today);
+  const s = stats.streak;
+  renderStreakChip();
+  const root = $('#streak-dashboard');
+  if (!root) return;
 
-  // Freeze: protect yesterday if it was missed, otherwise today.
+  /* ---- hero: flame, current/longest, milestone ring ---- */
+  const nm = stats.nextMilestone;
+  const ringC = 2 * Math.PI * 52;
+  const ringOff = nm ? ringC * (1 - Math.max(0.02, nm.progress)) : 0;
+  const hero =
+    '<div class="dash-hero">' +
+    '<div class="hero-flame-wrap"><div class="hero-flame">🔥</div>' +
+    '<div class="hero-glow"></div></div>' +
+    '<div class="hero-current" data-count="' + s.current + '">' +
+    fmtNum(s.current) + '</div>' +
+    '<div class="hero-label">ימים ברצף' +
+    (stats.currentStreakStart
+      ? ' · מאז ' + fmtDateHe(stats.currentStreakStart) : '') + '</div>' +
+    '<p class="hint center">' + (s.todayCovered
+      ? 'היום כבר כתוב — הרצף בטוח ✓'
+      : 'עוד לא נכתב היום. הרצף נשמר עד סוף היום.') + '</p>' +
+    '<div class="hero-row">' +
+    '<div class="hero-mini"><div class="hero-mini-num" data-count="' +
+    s.longest + '">' + fmtNum(s.longest) +
+    '</div><div class="stat-label">הרצף הארוך ביותר' +
+    (stats.longestRun.start
+      ? '<br>' + fmtDateHe(stats.longestRun.start) + ' – ' +
+        fmtDateHe(stats.longestRun.end) : '') + '</div></div>' +
+    (nm
+      ? '<div class="hero-ring-wrap"><svg class="hero-ring" ' +
+        'viewBox="0 0 120 120" aria-hidden="true">' +
+        '<circle class="ring-bg" cx="60" cy="60" r="52"></circle>' +
+        '<circle class="ring-fg" cx="60" cy="60" r="52" ' +
+        'stroke-dasharray="' + ringC.toFixed(1) + '" ' +
+        'stroke-dashoffset="' + ringOff.toFixed(1) + '"></circle></svg>' +
+        '<div class="hero-ring-center"><div class="hero-ring-num">' +
+        fmtNum(nm.target) + '</div><div class="stat-label">היעד הבא</div>' +
+        '</div></div>' +
+        '<div class="hero-mini"><div class="hero-mini-num">' +
+        fmtNum(nm.remaining) + '</div><div class="stat-label">' +
+        'ימים עד ' + fmtNum(nm.target) + ' ברצף 🎯</div></div>'
+      : '') +
+    '</div>' +
+    (nm ? '<div class="milestone-bar"><div class="milestone-fill" ' +
+      'style="width:' + Math.round(nm.progress * 100) + '%"></div></div>' +
+      '<div class="hint center">' + fmtNum(s.current) + ' מתוך ' +
+      fmtNum(nm.target) + ' · ' + Math.round(nm.progress * 100) +
+      '% בדרך</div>' : '') +
+    '</div>';
+
+  /* ---- headline stats ---- */
+  const readingH = Math.floor(stats.words.readingMinutes / 60);
+  const readingM = stats.words.readingMinutes % 60;
+  const cards =
+    '<div class="stat-grid">' +
+    statCard('📖', fmtNum(stats.totalDays), 'ימים נכתבו',
+      'מתוך ' + fmtNum(stats.spanDays) + ' מאז ' +
+      fmtDateHe(stats.first), stats.totalDays) +
+    statCard('💯', stats.percentWritten + '%', 'מהימים כוסו',
+      stats.missedDays
+        ? 'רק ' + fmtNum(stats.missedDays) + ' ימים בלי רשומה'
+        : 'אף יום לא פוספס!') +
+    statCard('📷', fmtNum(stats.totals.photos), 'תמונות',
+      stats.totalDays ? 'ממוצע ' +
+        (stats.totals.photos / stats.totalDays).toFixed(1) + ' ליום' : '',
+      stats.totals.photos) +
+    statCard('🎬', fmtNum(stats.totals.videos), 'סרטונים', '',
+      stats.totals.videos) +
+    statCard('🎙️', fmtNum(stats.totals.audio), 'הקלטות קוליות', '',
+      stats.totals.audio) +
+    statCard('✍️', fmtNum(stats.words.total), 'מילים נכתבו',
+      'ממוצע ' + fmtNum(stats.words.avgPerDay) + ' ליום' +
+      (stats.words.coverage < 100
+        ? ' · אינדקס ' + stats.words.coverage + '%' : ''),
+      stats.words.total) +
+    statCard('📚', readingH ? readingH + ' שע׳' : readingM + ' דק׳',
+      'זמן קריאה בקול', 'כל היומן, מההתחלה') +
+    statCard('❤️', fmtNum(stats.totals.reactions), 'לייקים',
+      Object.keys(stats.reactionsByEmoji).map((e) =>
+        e + ' ' + stats.reactionsByEmoji[e]).join(' · '),
+      stats.totals.reactions) +
+    '</div>';
+
+  /* ---- authors, friendly ---- */
+  const authorIds = Object.keys(CONFIG.AUTHORS).filter(
+    (id) => stats.authors[id]);
+  const maxAuthorWords = Math.max(1, ...authorIds.map(
+    (id) => stats.authors[id].words));
+  const authorsHtml = authorIds.length
+    ? '<div class="dash-card"><h3>🧡 מי כתב מה</h3>' +
+      authorIds.map((id) => {
+        const a = stats.authors[id];
+        const name = CONFIG.AUTHORS[id].name;
+        return '<div class="author-stat">' +
+          '<div class="author-stat-head">' + authorAvatar(id) +
+          '<b>' + escHtml(name) + '</b><span class="hint">' +
+          fmtNum(a.days) + ' ימים · ' + fmtNum(a.words) + ' מילים · ' +
+          fmtNum(a.photos) + ' תמונות' +
+          (a.videos ? ' · ' + fmtNum(a.videos) + ' סרטונים' : '') +
+          '</span></div>' +
+          '<div class="author-bar"><div class="author-fill author-fill-' +
+          id + '" style="width:' +
+          Math.max(3, Math.round((a.words / maxAuthorWords) * 100)) +
+          '%"></div></div></div>';
+      }).join('') +
+      '<p class="hint center">כתבתם יחד באותו יום ' +
+      fmtNum(stats.bothWrote) + ' פעמים · שניכם קראתם ' +
+      fmtNum(stats.bothRead) + ' רשומות ✓✓</p></div>'
+    : '';
+
+  /* ---- charts: per year + weekday ---- */
+  const maxYearDays = Math.max(1, ...stats.byYear.map((y) => y.days));
+  const yearChart = stats.byYear.length
+    ? '<div class="dash-card"><h3>📈 ימים לפי שנה</h3>' +
+      stats.byYear.map((y) =>
+        '<div class="chart-row"><span class="chart-label">' + y.year +
+        '</span><div class="chart-bar"><div class="chart-fill" style="width:' +
+        Math.round((y.days / maxYearDays) * 100) + '%"></div></div>' +
+        '<span class="chart-value">' + fmtNum(y.days) + ' ימים · ' +
+        fmtNum(y.photos) + ' 📷</span></div>').join('') + '</div>'
+    : '';
+  const weekdayNames = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי',
+    'שישי', 'שבת'];
+  const maxWd = Math.max(1, ...stats.weekday.map((w) => w.avgScore));
+  const weekdayChart =
+    '<div class="dash-card"><h3>📅 באיזה יום כותבים הכי הרבה?</h3>' +
+    '<div class="weekday-chart">' + stats.weekday.map((w) =>
+      '<div class="weekday-col' +
+      (stats.bestWeekday && w.day === stats.bestWeekday.day
+        ? ' best' : '') + '">' +
+      '<div class="weekday-bar-wrap"><div class="weekday-bar" ' +
+      'style="height:' + Math.max(4,
+        Math.round((w.avgScore / maxWd) * 100)) + '%"></div></div>' +
+      '<div class="weekday-name">' + weekdayNames[w.day] + '</div>' +
+      '<div class="weekday-sub">' + fmtNum(w.avgWords) + ' מילים<br>' +
+      w.avgPhotos.toFixed(1) + ' 📷</div></div>').join('') + '</div>' +
+    (stats.bestWeekday
+      ? '<p class="hint center">יום ' +
+        weekdayNames[stats.bestWeekday.day] +
+        ' הוא היום העשיר ביותר בממוצע ✨</p>' : '') + '</div>';
+
+  /* ---- records & memories ---- */
+  const rec = stats.records;
+  const records =
+    '<div class="dash-card"><h3>🏆 שיאים ורגעים</h3>' +
+    recordRow('🌱', 'הרשומה הראשונה', stats.first, '') +
+    rec.ordinal.filter((o) => o.n > 1).map((o) =>
+      recordRow('🎂', 'היום ה־' + fmtNum(o.n) + ' ביומן', o.date, '')
+    ).join('') +
+    (rec.mostPhotos && rec.mostPhotos.photos
+      ? recordRow('📸', 'הכי הרבה תמונות ביום אחד', rec.mostPhotos.date,
+          fmtNum(rec.mostPhotos.photos) + ' תמונות') : '') +
+    (rec.longestEntry && rec.longestEntry.words
+      ? recordRow('📝', 'הרשומה הארוכה ביותר', rec.longestEntry.date,
+          fmtNum(rec.longestEntry.words) + ' מילים') : '') +
+    (stats.bestMonth
+      ? '<div class="record-row record-static"><span class="record-icon">' +
+        '🌟</span><span class="record-main"><span class="record-label">' +
+        'החודש המלא ביותר</span><span class="record-date">' +
+        fmtMonthHe(stats.bestMonth.month) + ' · ' +
+        fmtNum(stats.bestMonth.days) + ' ימים · ' +
+        fmtNum(stats.bestMonth.photos) + ' תמונות</span></span></div>'
+      : '') +
+    stats.memories.map((m) =>
+      recordRow('🕰️', m.label, m.date, '')).join('') +
+    '<button type="button" id="random-memory" class="action-btn wide">' +
+    '🎲 זיכרון אקראי</button></div>';
+
+  /* ---- family: anniversary + kids timeline ---- */
+  const ann = stats.anniversaries;
+  const next = ann.next;
+  const family =
+    '<div class="anniversary-card"><div class="anniversary-big">' +
+    '❤️ יחד כבר ' + ann.monthsTogether + ' חודשים</div>' +
+    '<div class="hint center">חגגתם ' + fmtNum(ann.passed) +
+    ' פעמים ט׳ בחודש מאז תחילת היומן' +
+    (ann.written ? ' · ב־' + fmtNum(ann.written) + ' מהן גם נכתבה רשומה'
+      : '') + '</div>' +
+    (next ? '<div class="hint center">' +
+      (next.daysRemaining === 0
+        ? 'היום חוגגים ' + next.count + ' חודשים! 🎉'
+        : 'החגיגה הבאה: ' + next.count + ' חודשים · ' +
+          L.formatHebrewDate(next.date) + ' · ' + fmtDateHe(next.date) +
+          ' (עוד ' + next.daysRemaining + ' ימים)') + '</div>' : '') +
+    '</div>' +
+    '<div class="kids-card"><div class="kids-big">🧒 ' +
+    escHtml(L.kidsAgeLine(today)) + '</div>' +
+    L.KIDS.map((kid) => {
+      const nb = L.nextBirthday(kid, today);
+      const age = L.kidAge(kid, today);
+      return '<div class="hint center">🎂 ' +
+        escHtml(kid.fullName || kid.name) + ' יהיה בן ' +
+        (nb.turning === 1 ? 'שנה' : nb.turning === 2 ? 'שנתיים'
+          : nb.turning + ' שנים') + ' · ' + fmtDateHe(nb.date) +
+        (nb.daysRemaining === 0 ? ' · היום! 🎉'
+          : ' (עוד ' + nb.daysRemaining + ' ימים)') +
+        (age ? ' · ' + fmtNum(age.days) + ' ימים בעולם' : '') + '</div>';
+    }).join('') + '</div>';
+
+  /* ---- this month mini calendar + freeze ---- */
+  const [cy, cm] = today.split('-').map(Number);
+  const miniGrid = document.createElement('div');
+  miniGrid.className = 'calendar-grid dash-mini-cal';
+  buildCalendarGrid(miniGrid, today.slice(0, 7),
+    (iso) => { openDay(iso); showView('entry'); }, state.date, { idx });
+  const freezes = new Set(idx.meta.freezes || []);
   const yesterday = L.addDays(today, -1);
-  const target = (!idx.entries[yesterday] && !freezes.has(yesterday) && s.current === 0)
+  const target = (!idx.entries[yesterday] && !freezes.has(yesterday) &&
+      s.current === 0)
     ? yesterday
     : (!s.todayCovered ? today : null);
-  const btn = $('#freeze-btn');
-  if (target && L.canFreeze(idx.meta.freezes, today)) {
-    btn.hidden = false;
-    btn.textContent = target === today
-      ? 'הקפא את הרצף להיום'
-      : 'הקפא את הרצף לאתמול (הצלת הרצף)';
-    btn.onclick = () => freezeDay(target);
-  } else {
-    btn.hidden = true;
+  const canF = target && L.canFreeze(idx.meta.freezes, today);
+  const freezeCard =
+    '<div class="dash-card"><h3>❄️ הקפאת רצף</h3>' +
+    '<p class="hint center">' +
+    (canF
+      ? 'אפשר להקפיא ' + (target === today ? 'את היום' : 'את אתמול') +
+        ' ולשמור על הרצף גם בלי רשומה.'
+      : L.canFreeze(idx.meta.freezes, today)
+        ? 'ההקפאה השבועית זמינה — אבל הרצף בטוח, אין צורך.'
+        : 'ההקפאה של השבוע כבר נוצלה. הבאה בשבוע הבא.') +
+    (stats.freezesUsed
+      ? '<br>השתמשתם בהקפאה ' + fmtNum(stats.freezesUsed) + ' פעמים עד היום.'
+      : '') + '</p>' +
+    (canF
+      ? '<button type="button" id="freeze-btn" class="primary-btn wide">' +
+        (target === today ? 'הקפא את הרצף להיום'
+          : 'הקפא את הרצף לאתמול (הצלת הרצף)') + '</button>'
+      : '') +
+    '<div class="dash-mini-title">' + fmtMonthHe(today.slice(0, 7)) +
+    '</div><div id="dash-mini-cal-slot"></div></div>';
+
+  root.innerHTML = hero + cards + renderHeatmap(idx, stats) +
+    authorsHtml + yearChart + weekdayChart + records + family +
+    freezeCard;
+  const slot = root.querySelector('#dash-mini-cal-slot');
+  if (slot) slot.appendChild(miniGrid);
+  // Heatmap opens scrolled to the most recent weeks.
+  const heatScroll = root.querySelector('.heat-scroll');
+  if (heatScroll) heatScroll.scrollLeft = heatScroll.scrollWidth;
+
+  root.querySelectorAll('[data-goto]').forEach((el) => {
+    el.addEventListener('click', () => jumpTo(el.dataset.goto));
+  });
+  root.querySelectorAll('[data-heat-year]').forEach((el) => {
+    el.addEventListener('click', () => {
+      heatYear = Number(el.dataset.heatYear);
+      renderStreak();
+    });
+  });
+  const rnd = root.querySelector('#random-memory');
+  if (rnd) {
+    rnd.addEventListener('click', () => {
+      const dates = Object.keys(idx.entries).filter((d) => d < today);
+      if (dates.length) {
+        jumpTo(dates[Math.floor(Math.random() * dates.length)]);
+      }
+    });
   }
+  const fbtn = root.querySelector('#freeze-btn');
+  if (fbtn && target) fbtn.addEventListener('click', () => freezeDay(target));
+  animateCounters(root);
 }
+
 
 async function freezeDay(date) {
   if (!state.index.meta.freezes.includes(date)) {
@@ -4133,9 +4762,7 @@ function fillJumpPreview(el, date, compact) {
     const img = document.createElement('img');
     img.className = compact ? '' : 'jump-preview-thumb';
     img.alt = '';
-    state.store.photoSrc({ fileId: cover })
-      .then((src) => { if (src && el.isConnected) img.src = src; })
-      .catch(() => img.remove());
+    setThumb(img, cover, 320, () => img.remove());
     el.appendChild(img);
   }
   const main = document.createElement('span');
@@ -4701,11 +5328,19 @@ function wireCalendarPager() {
     e.preventDefault();
     drag.samples.push({ x: e.clientX, t: now() });
     if (drag.samples.length > 8) drag.samples.shift();
-    // Follow the finger, with slight resistance past one panel.
-    const width = viewport.clientWidth;
-    const clamped = Math.max(-width, Math.min(width, dx));
-    track.style.transform =
-      'translateX(calc(-100% + ' + clamped + 'px))';
+    // Follow the finger via rAF (pointermove can fire faster than
+    // the display refresh; writing transform per event wastes frames).
+    drag.dx = dx;
+    if (!drag.raf) {
+      drag.raf = requestAnimationFrame(() => {
+        if (!drag) return;
+        drag.raf = 0;
+        const width = viewport.clientWidth;
+        const clamped = Math.max(-width, Math.min(width, drag.dx || 0));
+        track.style.transform =
+          'translate3d(' + (-width + clamped) + 'px,0,0)';
+      });
+    }
   });
   const endDrag = (e) => {
     if (!drag || e.pointerId !== drag.id) return;
@@ -4722,14 +5357,24 @@ function wireCalendarPager() {
     drag = null;
     if (!wasX) return;
     calPager.suppressClickUntil = now() + 400;
-    const months = L.calendarSwipeMonths(dx, velocity, viewport.clientWidth);
+    const width = viewport.clientWidth;
+    const months = L.calendarSwipeMonths(dx, velocity, width);
     if (months) {
       if (navigator.vibrate) navigator.vibrate(10);
-      flipCalendarMonths(months);
+      // Carry the finger offset into the fling — no jump on release.
+      flipCalendarMonths(months,
+        Math.max(-width, Math.min(width, dx)));
     } else {
-      // Spring back to the current month.
-      track.style.transition = 'transform 240ms cubic-bezier(0.22,0.9,0.3,1)';
-      track.style.transform = 'translateX(-100%)';
+      // Spring back to the current month (rAF, same easing family).
+      const fromPx = -width + Math.max(-width, Math.min(width, dx));
+      const t0 = performance.now();
+      const spring = (tNow) => {
+        const t = Math.min(1, (tNow - t0) / 240);
+        const px = fromPx + (-width - fromPx) * L.easeOutQuint(t);
+        track.style.transform = 'translate3d(' + px.toFixed(2) + 'px,0,0)';
+        if (t < 1) requestAnimationFrame(spring);
+      };
+      requestAnimationFrame(spring);
     }
   };
   viewport.addEventListener('pointerup', endDrag);
@@ -4981,6 +5626,7 @@ function signOut() {
   LS.del('authPhotosGranted');
   LS.del('googlePhotosPending');
   LS.del('googlePhotosLastError');
+  ThumbCache.clear().catch(() => {}); // thumbs never outlive sign-out
   photosToken = null;
   clearTimeout(renewalTimer);
   if (window.google && google.accounts.oauth2.revoke) {

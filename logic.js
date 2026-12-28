@@ -1810,6 +1810,65 @@
 
   /* ---- search index document (search-index.json in Drive) ---- */
 
+  /** Word count of plain text (whitespace-separated tokens). */
+  function countWords(text) {
+    var t = String(text || '').trim();
+    return t ? t.split(/\s+/).length : 0;
+  }
+
+  /**
+   * Exact per-author contribution of one entry:
+   * {authorId: {words, photos, videos, audio}}. Words come from text
+   * runs (plus a custom title), media from block authorship. Stored
+   * in the search doc so the streak dashboard can show Zak/Yifat
+   * stats without fetching every entry.
+   */
+  function authorStatsFromEntry(entry) {
+    var out = {};
+    function slot(a) {
+      if (!a) return null;
+      if (!out[a]) out[a] = { words: 0, photos: 0, videos: 0, audio: 0 };
+      return out[a];
+    }
+    if (entry && entry.title && entry.title.author &&
+        !isAutoTitle(entry.title.text, entry.date)) {
+      slot(entry.title.author).words += countWords(entry.title.text);
+    }
+    ((entry && entry.blocks) || []).forEach(function (b) {
+      if (!blockHasContent(b)) return;
+      if (b.type === 'text') {
+        (b.runs || []).forEach(function (r) {
+          var s = slot(r.author);
+          if (s) s.words += countWords(r.text);
+        });
+      } else {
+        var s = slot(b.author);
+        if (!s) return;
+        if (b.type === 'photo') s.photos++;
+        else if (b.type === 'video') s.videos++;
+        else if (b.type === 'audio') s.audio++;
+      }
+    });
+    return out;
+  }
+
+  function sanitizeAuthorStats(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var out = {}, any = false;
+    Object.keys(raw).forEach(function (a) {
+      var v = raw[a];
+      if (!v || typeof v !== 'object') return;
+      out[a] = {
+        words: Math.max(0, Number(v.words) || 0),
+        photos: Math.max(0, Number(v.photos) || 0),
+        videos: Math.max(0, Number(v.videos) || 0),
+        audio: Math.max(0, Number(v.audio) || 0),
+      };
+      any = true;
+    });
+    return any ? out : null;
+  }
+
   function emptySearchIndex() {
     return { version: 1, updatedAt: 0, entries: {} };
   }
@@ -1839,6 +1898,7 @@
       hasVideo: (summary.videoCount || 0) > 0,
       reactions: summary.reactions,
       cover: summary.cover,
+      authorStats: authorStatsFromEntry(entry),
       updatedAt: summary.updatedAt,
       indexedAt: nowMs || 0,
     };
@@ -1875,6 +1935,7 @@
         reactions: (d.reactions && typeof d.reactions === 'object')
           ? d.reactions : {},
         cover: typeof d.cover === 'string' ? d.cover : null,
+        authorStats: sanitizeAuthorStats(d.authorStats),
         updatedAt: Number(d.updatedAt) || 0,
         indexedAt: Number(d.indexedAt) || 0,
       };
@@ -2593,7 +2654,7 @@
       .map(function (r) { return r.date; });
   }
 
-  var STREAK_MILESTONES = [7, 30, 100, 365, 1000];
+  var STREAK_MILESTONES = [7, 30, 100, 365, 1000, 1500, 2000, 3000];
   /** Milestone hit exactly at this streak length, or null. */
   function streakMilestone(current) {
     return STREAK_MILESTONES.indexOf(current) !== -1 ? current : null;
@@ -4229,6 +4290,419 @@
     return null;
   }
 
+  /* ---------------- streak dashboard statistics ----------------
+   * Zak: "תשפר את הדף של רצף. שיהיה בו יותר תוכן... סטטיסטיקות...
+   * שיהיה מספק לראות את זה". Everything here is computed on-device
+   * from index.json summaries + search-index.json docs — no extra
+   * Drive fetches. Words come from search docs (coverage reported so
+   * the UI can be honest while the index is still backfilling);
+   * per-author words/media are exact when the doc carries
+   * authorStats, otherwise split evenly between the day's authors
+   * and flagged as estimated. */
+
+  /** Next streak milestone after `current`:
+   *  {target, remaining, previous, progress 0..1} or null past the top. */
+  function nextStreakMilestone(current) {
+    current = Math.max(0, current || 0);
+    var previous = 0;
+    for (var i = 0; i < STREAK_MILESTONES.length; i++) {
+      var m = STREAK_MILESTONES[i];
+      if (current < m) {
+        return {
+          target: m, remaining: m - current, previous: previous,
+          progress: previous === m ? 1
+            : (current - previous) / (m - previous),
+        };
+      }
+      previous = m;
+    }
+    return null;
+  }
+
+  /** Activity score of one day, for heatmap intensity. */
+  function dayActivityScore(summary, doc) {
+    if (!summary && !doc) return 0;
+    var words = doc && !doc.deleted ? countWords(doc.text) : 0;
+    var photos = summary ? (summary.photoCount || 0)
+      : (doc ? (doc.photoCount || 0) : 0);
+    var videos = summary ? (summary.videoCount || 0)
+      : (doc ? (doc.videoCount || 0) : 0);
+    var audio = summary ? (summary.audioCount || 0)
+      : (doc ? (doc.audioCount || 0) : 0);
+    return words + photos * 40 + videos * 90 + audio * 60;
+  }
+
+  /** Heatmap intensity 0 (no entry) .. 4 (a rich day). */
+  function heatLevel(summary, doc) {
+    if (!summary) return 0;
+    var score = dayActivityScore(summary, doc);
+    if (score < 60) return 1;
+    if (score < 160) return 2;
+    if (score < 320) return 3;
+    return 4;
+  }
+
+  /**
+   * GitHub-style contribution model for one Gregorian year: columns
+   * are weeks (Sunday..Saturday rows), chronological left-to-right.
+   * Returns {year, weeks: [[cell x7], ...], monthLabels:
+   * [{week, month}], daysWritten, maxScore}. A cell is
+   * {date, inYear, future, level, score, photos, words, frozen,
+   * anniversary} — anniversary carries the months-together count
+   * when the day is a Hebrew 9th.
+   */
+  function heatmapModel(index, searchIndex, year, today) {
+    var entries = (index && index.entries) || {};
+    var freezes = new Set((index && index.meta &&
+      index.meta.freezes) || []);
+    var docs = (searchIndex && searchIndex.entries) || {};
+    today = today || todayISO();
+    var jan1 = year + '-01-01';
+    var start = addDays(jan1, -parseISODate(jan1).getDay()); // Sunday
+    var dec31 = year + '-12-31';
+    var end = addDays(dec31, 6 - parseISODate(dec31).getDay());
+    var weeks = [], monthLabels = [], daysWritten = 0, maxScore = 0;
+    var seenMonth = -1;
+    for (var w = start; w <= end; w = addDays(w, 7)) {
+      var col = [];
+      for (var r = 0; r < 7; r++) {
+        var iso = addDays(w, r);
+        var inYear = iso.slice(0, 4) === String(year);
+        var summary = entries[iso] || null;
+        var doc = docs[iso] && !docs[iso].deleted ? docs[iso] : null;
+        var score = dayActivityScore(summary, doc);
+        if (inYear && summary) {
+          daysWritten++;
+          if (score > maxScore) maxScore = score;
+        }
+        var ann = inYear ? anniversaryInfo(iso) : null;
+        col.push({
+          date: iso, inYear: inYear, future: iso > today,
+          level: inYear ? heatLevel(summary, doc) : 0,
+          score: score,
+          photos: summary ? (summary.photoCount || 0) : 0,
+          words: doc ? countWords(doc.text) : 0,
+          frozen: freezes.has(iso),
+          anniversary: ann ? ann.count : null,
+        });
+        if (inYear) {
+          var month = Number(iso.slice(5, 7)) - 1;
+          if (month !== seenMonth) {
+            seenMonth = month;
+            // Label the first column that contains the month's start
+            // area (GitHub puts the label above that column).
+            if (Number(iso.slice(8, 10)) <= 7) {
+              monthLabels.push({ week: weeks.length, month: month });
+            }
+          }
+        }
+      }
+      weeks.push(col);
+    }
+    return { year: year, weeks: weeks, monthLabels: monthLabels,
+      daysWritten: daysWritten, maxScore: maxScore };
+  }
+
+  /**
+   * The whole dashboard in one pure computation.
+   * index: index.json ({entries, meta:{freezes, longestStreakSeed}});
+   * searchIndex: search-index.json; today: ISO date.
+   */
+  function journalStats(index, searchIndex, today) {
+    today = today || todayISO();
+    var entries = (index && index.entries) || {};
+    var meta = (index && index.meta) || {};
+    var freezes = (meta.freezes || []).filter(function (d) {
+      return d <= today;
+    });
+    var docs = (searchIndex && searchIndex.entries) || {};
+    var dates = Object.keys(entries).filter(function (d) {
+      return d <= today;
+    }).sort();
+    var streak = computeStreak(dates, freezes, today,
+      meta.longestStreakSeed || 0);
+
+    var first = dates.length ? dates[0] : null;
+    var last = dates.length ? dates[dates.length - 1] : null;
+    var spanDays = first ? diffDays(first, today) + 1 : 0;
+    var covered = new Set(dates.concat(freezes));
+
+    // Longest/current run ranges (entry+freeze covered days).
+    var longestRun = { length: 0, start: null, end: null };
+    var runStart = null, runLen = 0, prev = null;
+    Array.from(covered).sort().forEach(function (d) {
+      if (prev && diffDays(prev, d) === 1) runLen++;
+      else { runStart = d; runLen = 1; }
+      if (runLen > longestRun.length) {
+        longestRun = { length: runLen, start: runStart, end: d };
+      }
+      prev = d;
+    });
+    var currentStart = streak.current > 0
+      ? addDays(covered.has(today) ? today : addDays(today, -1),
+          -(streak.current - 1))
+      : null;
+
+    var totals = { photos: 0, videos: 0, audio: 0, reactions: 0 };
+    var reactionsByEmoji = {};
+    var bothRead = 0, bothWrote = 0;
+    var byYearMap = {}, byMonthMap = {};
+    var weekday = [];
+    for (var wi = 0; wi < 7; wi++) {
+      weekday.push({ day: wi, days: 0, photos: 0, words: 0, score: 0 });
+    }
+    var authors = {};
+    function authorSlot(a) {
+      if (!authors[a]) {
+        authors[a] = { author: a, days: 0, words: 0, photos: 0,
+          videos: 0, audio: 0, exactDays: 0, estimatedDays: 0 };
+      }
+      return authors[a];
+    }
+    var wordsTotal = 0, indexedDays = 0;
+    var longestEntry = null;   // {date, words}
+    var mostPhotos = null;     // {date, photos}
+    var richestDay = null;     // {date, score}
+
+    dates.forEach(function (date) {
+      var s = entries[date] || {};
+      var doc = docs[date] && !docs[date].deleted ? docs[date] : null;
+      var words = doc ? countWords(doc.text) : 0;
+      if (doc) { indexedDays++; wordsTotal += words; }
+      var photos = s.photoCount || 0, videos = s.videoCount || 0;
+      var audio = s.audioCount || 0;
+      totals.photos += photos;
+      totals.videos += videos;
+      totals.audio += audio;
+      Object.keys(s.reactions || {}).forEach(function (a) {
+        var e = s.reactions[a];
+        if (!e) return;
+        totals.reactions++;
+        reactionsByEmoji[e] = (reactionsByEmoji[e] || 0) + 1;
+      });
+      if ((s.readBy || []).length >= 2) bothRead++;
+      var dayAuthors = (s.authors || []).filter(Boolean);
+      if (dayAuthors.length >= 2) bothWrote++;
+      if (!mostPhotos || photos > mostPhotos.photos) {
+        mostPhotos = { date: date, photos: photos };
+      }
+      if (doc && (!longestEntry || words > longestEntry.words)) {
+        longestEntry = { date: date, words: words };
+      }
+      var score = dayActivityScore(s, doc);
+      if (!richestDay || score > richestDay.score) {
+        richestDay = { date: date, score: score };
+      }
+
+      var year = date.slice(0, 4), month = date.slice(0, 7);
+      var y = byYearMap[year] || (byYearMap[year] =
+        { year: Number(year), days: 0, photos: 0, words: 0 });
+      y.days++; y.photos += photos; y.words += words;
+      var m = byMonthMap[month] || (byMonthMap[month] =
+        { month: month, days: 0, photos: 0, words: 0, score: 0 });
+      m.days++; m.photos += photos; m.words += words; m.score += score;
+
+      var wd = weekday[parseISODate(date).getDay()];
+      wd.days++; wd.photos += photos; wd.words += words; wd.score += score;
+
+      // Per-author: exact from authorStats when present, else an
+      // even split between the day's authors (flagged estimated).
+      var exact = doc ? sanitizeAuthorStats(doc.authorStats) : null;
+      dayAuthors.forEach(function (a) { authorSlot(a).days++; });
+      if (exact) {
+        Object.keys(exact).forEach(function (a) {
+          var slot = authorSlot(a), v = exact[a];
+          slot.words += v.words; slot.photos += v.photos;
+          slot.videos += v.videos; slot.audio += v.audio;
+          slot.exactDays++;
+        });
+      } else if (dayAuthors.length) {
+        var share = 1 / dayAuthors.length;
+        dayAuthors.forEach(function (a) {
+          var slot = authorSlot(a);
+          slot.words += words * share;
+          slot.photos += photos * share;
+          slot.videos += videos * share;
+          slot.audio += audio * share;
+          slot.estimatedDays++;
+        });
+      }
+    });
+    Object.keys(authors).forEach(function (a) {
+      var s = authors[a];
+      s.words = Math.round(s.words);
+      s.photos = Math.round(s.photos);
+      s.videos = Math.round(s.videos);
+      s.audio = Math.round(s.audio);
+    });
+
+    var byYear = Object.keys(byYearMap).sort().map(function (k) {
+      return byYearMap[k];
+    });
+    var months = Object.keys(byMonthMap).sort().map(function (k) {
+      return byMonthMap[k];
+    });
+    var bestMonth = months.slice().sort(function (a, b) {
+      return b.days - a.days || b.score - a.score;
+    })[0] || null;
+    weekday.forEach(function (wd) {
+      wd.avgWords = wd.days ? wd.words / wd.days : 0;
+      wd.avgPhotos = wd.days ? wd.photos / wd.days : 0;
+      wd.avgScore = wd.days ? wd.score / wd.days : 0;
+    });
+    var bestWeekday = weekday.slice().sort(function (a, b) {
+      return b.avgScore - a.avgScore;
+    })[0];
+
+    // Anniversaries (Hebrew 9ths) since the journal began: how many
+    // passed, and on how many an entry was written.
+    var annPassed = 0, annWritten = 0, annLatest = null;
+    if (first) {
+      var cursor = nextAnniversary(first);
+      var guard = 0;
+      while (cursor && cursor.date <= today && guard++ < 600) {
+        annPassed++;
+        if (entries[cursor.date]) annWritten++;
+        annLatest = { date: cursor.date, count: cursor.count };
+        cursor = nextAnniversary(addDays(cursor.date, 1));
+      }
+    }
+
+    // Ordinal day records: the 1st/100th/500th/1000th written day…
+    var ordinalRecords = [1, 100, 500, 1000, 1500]
+      .filter(function (n) { return dates.length >= n; })
+      .map(function (n) { return { n: n, date: dates[n - 1] }; });
+
+    return {
+      today: today,
+      first: first, last: last,
+      totalDays: dates.length,
+      spanDays: spanDays,
+      percentWritten: spanDays
+        ? Math.round((dates.length / spanDays) * 1000) / 10 : 0,
+      missedDays: Math.max(0, spanDays - covered.size),
+      freezesUsed: freezes.length,
+      streak: streak,
+      currentStreakStart: currentStart,
+      longestRun: longestRun,
+      nextMilestone: nextStreakMilestone(streak.current),
+      totals: totals,
+      reactionsByEmoji: reactionsByEmoji,
+      bothRead: bothRead, bothWrote: bothWrote,
+      words: {
+        total: wordsTotal,
+        indexedDays: indexedDays,
+        coverage: dates.length
+          ? Math.round((indexedDays / dates.length) * 100) : 100,
+        avgPerDay: indexedDays
+          ? Math.round((wordsTotal / indexedDays) * 10) / 10 : 0,
+        // Reading-time flavour: ~180 Hebrew words/minute aloud.
+        readingMinutes: Math.round(wordsTotal / 180),
+      },
+      authors: authors,
+      byYear: byYear,
+      months: months,
+      bestMonth: bestMonth,
+      weekday: weekday,
+      bestWeekday: bestWeekday,
+      records: {
+        mostPhotos: mostPhotos,
+        longestEntry: longestEntry,
+        richestDay: richestDay,
+        ordinal: ordinalRecords,
+      },
+      anniversaries: {
+        passed: annPassed, written: annWritten, latest: annLatest,
+        monthsTogether: monthsTogether(today),
+        next: nextAnniversary(today),
+      },
+      memories: onThisDay(entries, today),
+      years: byYear.map(function (y) { return y.year; }),
+    };
+  }
+
+
+  /* ---------------- thumbnail cache policy ----------------
+   * Zak: "למה כל פעם התמונות הקטנות נטענות מחדש?" Thumbnails were
+   * full-size originals re-downloaded every session (in-memory cache
+   * only). Now: downscaled thumbs persist in IndexedDB on-device,
+   * keyed by Drive fileId + size bucket, LRU-evicted under a byte
+   * cap. Pure policy here; IndexedDB plumbing in app.js. */
+
+  var THUMB_SIZES = [320, 720]; // calendar/feed covers, entry grid
+
+  /** Smallest bucket that covers the requested display size. */
+  function thumbSizeBucket(px) {
+    var want = Math.max(1, Number(px) || THUMB_SIZES[0]);
+    for (var i = 0; i < THUMB_SIZES.length; i++) {
+      if (want <= THUMB_SIZES[i]) return THUMB_SIZES[i];
+    }
+    return THUMB_SIZES[THUMB_SIZES.length - 1];
+  }
+
+  function thumbCacheKey(fileId, px) {
+    return String(fileId || '') + '@' + thumbSizeBucket(px);
+  }
+
+  /**
+   * Which cached thumbs to evict so total <= capBytes and count <=
+   * capCount, least-recently-used first. records: [{key, size,
+   * lastAccess}]. The just-written key (keepKey) is never evicted.
+   */
+  function planThumbEviction(records, capBytes, capCount, keepKey) {
+    var sorted = (records || []).slice().sort(function (a, b) {
+      return (a.lastAccess || 0) - (b.lastAccess || 0);
+    });
+    var total = sorted.reduce(function (n, r) {
+      return n + (Number(r.size) || 0);
+    }, 0);
+    var count = sorted.length, evict = [];
+    for (var i = 0; i < sorted.length; i++) {
+      if (total <= capBytes && count <= capCount) break;
+      var r = sorted[i];
+      if (r.key === keepKey) continue;
+      evict.push(r.key);
+      total -= Number(r.size) || 0;
+      count--;
+    }
+    return evict;
+  }
+
+  /* ---------------- calendar pager physics ----------------
+   * Smoothness pass (Zak: "הדפדוף בלוח השנה לא חלק מספיק"): the
+   * fling is one continuous rAF animation over a virtual strip of
+   * months with easeOutQuint deceleration — no per-month DOM rebuild,
+   * no setTimeout stepping. Pure math here, DOM in app.js. */
+
+  function easeOutQuint(t) {
+    t = Math.max(0, Math.min(1, t));
+    return 1 - Math.pow(1 - t, 5);
+  }
+
+  /** Fling duration: one month is snappy, a year-flip glides. */
+  function calendarFlingDuration(months) {
+    var n = Math.abs(months || 0);
+    if (n <= 1) return 300;
+    return Math.min(950, 300 + n * 85);
+  }
+
+  /**
+   * Track offset (px, relative to centered current month) at time t
+   * of a fling: from startPx to -dir*months*width, decelerating.
+   * dir +1 = next months (track moves left, offset negative).
+   */
+  function calendarFlingOffset(startPx, dir, months, width, t) {
+    var target = -dir * Math.abs(months) * width;
+    return startPx + (target - startPx) * easeOutQuint(t);
+  }
+
+  /** Which month index (relative) is centered at a track offset. */
+  function calendarCenteredDelta(offsetPx, width) {
+    if (!width) return 0;
+    return Math.round(-offsetPx / width) + 0; // +0 normalizes -0
+  }
+
+
   var api = {
     toISODate: toISODate, todayISO: todayISO, parseISODate: parseISODate,
     addDays: addDays, diffDays: diffDays, weekKey: weekKey,
@@ -4332,6 +4806,17 @@
     shiftMonthStr: shiftMonthStr,
     anniversaryLabel: anniversaryLabel,
     anniversaryInMonth: anniversaryInMonth,
+    countWords: countWords,
+    authorStatsFromEntry: authorStatsFromEntry,
+    nextStreakMilestone: nextStreakMilestone,
+    dayActivityScore: dayActivityScore, heatLevel: heatLevel,
+    heatmapModel: heatmapModel, journalStats: journalStats,
+    THUMB_SIZES: THUMB_SIZES, thumbSizeBucket: thumbSizeBucket,
+    thumbCacheKey: thumbCacheKey, planThumbEviction: planThumbEviction,
+    easeOutQuint: easeOutQuint,
+    calendarFlingDuration: calendarFlingDuration,
+    calendarFlingOffset: calendarFlingOffset,
+    calendarCenteredDelta: calendarCenteredDelta,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
