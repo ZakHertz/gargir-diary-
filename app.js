@@ -1791,9 +1791,17 @@ function renderLegend() {
   const html = Object.entries(CONFIG.AUTHORS).map(([id, a]) =>
     `<span class="legend-author">${authorAvatar(id)}${escHtml(a.name)}</span>`).join('');
   $('#author-legend').innerHTML = html;
+  // Legend carries the displayed month's real count, e.g.
+  // '❤️ ט׳ בחודש — 41 חודשים יחד' (was missing the count).
+  const [cy, cm] = state.calMonth.split('-').map(Number);
+  const anniv = L.anniversaryInMonth(cy, cm) ||
+    L.nextAnniversary(state.calMonth + '-01');
+  const annivText = anniv
+    ? '❤️ ט׳ בחודש — ' + L.anniversaryLabel(anniv.count)
+    : '❤️ ט׳ בחודש';
   $('#calendar-legend').innerHTML = html +
     '<span><span class="dot dot-freeze"></span>יום מוקפא ❄</span>' +
-    '<span>❤️ ט׳ בחודש — חודש יחד</span>';
+    '<span>' + annivText + '</span>';
 }
 
 function blockElement(block) {
@@ -3736,8 +3744,12 @@ async function hydrateFeedItem(card) {
   feedEntryCache.set(date, entry);
   noteEntryForSearch(entry); // lazy backfill from feed loads
 
-  const photos = (entry.blocks || []).filter(
-    (b) => (b.type === 'photo' || b.type === 'video') && b.fileId);
+  // Same display grouping as the entry view: all media in one grid
+  // after the title, then text (groupBlocks collects every photo/video).
+  const mediaGroup = L.groupBlocks(entry.blocks)
+    .find((g) => g.type === 'photos');
+  const photos = (mediaGroup ? mediaGroup.blocks : [])
+    .filter((b) => b.fileId);
   if (photos.length) {
     const shown = photos.slice(0, 6);
     const grid = document.createElement('div');
@@ -3764,16 +3776,94 @@ async function hydrateFeedItem(card) {
   }
 }
 
+/* Calendar pager: only prev/current/next month panels exist in the
+ * DOM (virtualized); the track follows the finger and a fast fling
+ * flips several months with momentum. */
+const calPager = {
+  animating: false,
+  suppressClickUntil: 0,
+  wheelAccum: 0,
+  wheelTimer: null,
+};
+
+function calendarPanel(monthStr, opts) {
+  const panel = document.createElement('div');
+  panel.className = 'calendar-panel';
+  const grid = document.createElement('div');
+  grid.className = 'calendar-grid';
+  panel.appendChild(grid);
+  const title = buildCalendarGrid(grid, monthStr,
+    (iso) => {
+      if (now() < calPager.suppressClickUntil) return;
+      openDay(iso); showView('entry');
+    }, state.date, opts);
+  return { panel, title };
+}
+
 function renderCalendar() {
-  $('#calendar-title').textContent = buildCalendarGrid(
-    $('#calendar-grid'), state.calMonth,
-    (iso) => { openDay(iso); showView('entry'); }, state.date);
+  if (calPager.animating) return; // landing render refreshes everything
+  const track = $('#calendar-track');
+  track.style.transition = 'none';
+  track.textContent = '';
+  [-1, 0, 1].forEach((delta) => {
+    const { panel, title } = calendarPanel(
+      L.shiftMonthStr(state.calMonth, delta));
+    if (delta === 0) $('#calendar-title').textContent = title + ' ▾';
+    track.appendChild(panel);
+  });
+  track.style.transform = 'translateX(-100%)';
   renderLegend();
+}
+
+/** Flip delta months with a slide. Multi-month flings step through
+ *  the intermediate months quickly (no thumbnails mid-flip, so it
+ *  stays 60fps), decelerating into the landing month. */
+function flipCalendarMonths(delta) {
+  if (!delta || calPager.animating) return;
+  const dir = delta > 0 ? 1 : -1;
+  const steps = Math.abs(delta);
+  calPager.animating = true;
+  let done = 0;
+  const stepOnce = () => {
+    const track = $('#calendar-track');
+    const width = track.parentElement.clientWidth;
+    const dur = steps === 1 ? 260
+      : Math.max(70, 200 - done * 22); // fast, easing out
+    track.style.transition =
+      'transform ' + dur + 'ms cubic-bezier(0.22,0.9,0.3,1)';
+    // dir>0 (next month) slides left, revealing the right panel.
+    track.style.transform =
+      'translateX(calc(-100% + ' + (-dir * width) + 'px))';
+    setTimeout(() => {
+      state.calMonth = L.shiftMonthStr(state.calMonth, dir);
+      done++;
+      if (done < steps) {
+        // Rebuild centered on the intermediate month, thumbnails off.
+        const t = $('#calendar-track');
+        t.style.transition = 'none';
+        t.textContent = '';
+        [-1, 0, 1].forEach((d) => {
+          const { panel, title } = calendarPanel(
+            L.shiftMonthStr(state.calMonth, d), { thumbs: false });
+          if (d === 0) $('#calendar-title').textContent = title + ' ▾';
+          t.appendChild(panel);
+        });
+        t.style.transform = 'translateX(-100%)';
+        renderLegend();
+        if (navigator.vibrate) navigator.vibrate(4); // month tick
+        requestAnimationFrame(stepOnce);
+      } else {
+        calPager.animating = false;
+        renderCalendar(); // full render with thumbnails on landing
+      }
+    }, dur);
+  };
+  requestAnimationFrame(stepOnce);
 }
 
 /** Build one month grid (main calendar + jump-sheet mini calendar).
  *  Returns the title text. onPick(iso) handles a day tap. */
-function buildCalendarGrid(grid, monthStr, onPick, selectedDate) {
+function buildCalendarGrid(grid, monthStr, onPick, selectedDate, opts) {
   const [y, m] = monthStr.split('-').map(Number);
   const title = monthFmt.format(new Date(y, m - 1, 1)) +
     ' · ' + L.hebrewMonthsLabel(y, m);
@@ -3804,7 +3894,7 @@ function buildCalendarGrid(grid, monthStr, onPick, selectedDate) {
       (kidBirthday ? ' kid-birthday' : '') +
       (kidWeek ? ' kid-week' : '');
     const titleParts = [];
-    if (anniv) titleParts.push(anniv.count + ' חודשים יחד ❤️');
+    if (anniv) titleParts.push(L.anniversaryLabel(anniv.count));
     kidMiles.forEach((a) => titleParts.push(a.isBirthday
       ? '🎂 ' + a.kid.name + ' בן ' + a.years : a.label));
     if (titleParts.length) {
@@ -3813,11 +3903,12 @@ function buildCalendarGrid(grid, monthStr, onPick, selectedDate) {
     }
     let inner = `<span class="cal-dom">${d.getDate()}</span>` +
       `<span class="cal-hebrew">${L.hebrewDayNumeral(L.hebrewDate(iso).day)}</span>` +
-      (anniv ? '<span class="cal-heart">❤️</span>' : '') +
+      (anniv ? '<span class="cal-heart">❤️<span class="cal-anniv-count">' +
+        anniv.count + '</span></span>' : '') +
       (kidBirthday ? '<span class="cal-cake">🎂</span>' : '') +
       (kidWeek ? '<span class="cal-week-dot"></span>' : '');
     const cover = summary && (summary.cover || coverFromLocal(iso));
-    if (cover) {
+    if (cover && !(opts && opts.thumbs === false)) {
       btn.classList.add('has-thumb');
       const img = document.createElement('img');
       img.className = 'cal-thumb';
@@ -4490,8 +4581,12 @@ function wireChrome() {
     showView('entry');
     openJumpSheet();
   });
-  $('#prev-month').addEventListener('click', () => shiftMonth(-1));
-  $('#next-month').addEventListener('click', () => shiftMonth(1));
+  $('#prev-month').addEventListener('click', () => flipCalendarMonths(-1));
+  $('#next-month').addEventListener('click', () => flipCalendarMonths(1));
+  $('#calendar-today').addEventListener('click', goCalendarToday);
+  $('#calendar-title').addEventListener('click', openMonthPicker);
+  wireCalendarPager();
+  wireMonthPicker();
   $('#author-chip').addEventListener('click', () => {
     // In demo (or if the Google email is unmapped) allow switching author,
     // so both colours can be tried before Yifat is connected.
@@ -4562,10 +4657,172 @@ function wireChrome() {
 }
 
 function shiftMonth(delta) {
-  const [y, m] = state.calMonth.split('-').map(Number);
-  const d = new Date(y, m - 1 + delta, 1);
-  state.calMonth = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+  state.calMonth = L.shiftMonthStr(state.calMonth, delta);
   renderCalendar();
+}
+
+function goCalendarToday() {
+  const target = L.todayISO().slice(0, 7);
+  if (target === state.calMonth) { renderCalendar(); return; }
+  const [y1, m1] = state.calMonth.split('-').map(Number);
+  const [y2, m2] = target.split('-').map(Number);
+  const delta = (y2 - y1) * 12 + (m2 - m1);
+  if (Math.abs(delta) <= 12) flipCalendarMonths(delta);
+  else { state.calMonth = target; renderCalendar(); }
+}
+
+/** Swipe/drag/wheel/keyboard month navigation on the calendar.
+ *  Pointer Events cover touch + mouse; axis lock keeps vertical
+ *  page scroll intact. Release velocity -> momentum months. */
+function wireCalendarPager() {
+  const viewport = $('#calendar-viewport');
+  const track = $('#calendar-track');
+  let drag = null;
+
+  viewport.addEventListener('pointerdown', (e) => {
+    if (calPager.animating || e.button > 0) return;
+    drag = {
+      id: e.pointerId, x: e.clientX, y: e.clientY,
+      axis: null, samples: [{ x: e.clientX, t: now() }],
+    };
+  });
+  viewport.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    if (!drag.axis) {
+      drag.axis = L.calendarAxisLock(dx, dy);
+      if (drag.axis === 'x') {
+        try { viewport.setPointerCapture(e.pointerId); } catch {}
+        track.style.transition = 'none';
+      }
+    }
+    if (drag.axis !== 'x') return;
+    e.preventDefault();
+    drag.samples.push({ x: e.clientX, t: now() });
+    if (drag.samples.length > 8) drag.samples.shift();
+    // Follow the finger, with slight resistance past one panel.
+    const width = viewport.clientWidth;
+    const clamped = Math.max(-width, Math.min(width, dx));
+    track.style.transform =
+      'translateX(calc(-100% + ' + clamped + 'px))';
+  });
+  const endDrag = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x;
+    const wasX = drag.axis === 'x';
+    // Velocity from the last ~100ms of samples (px/ms).
+    let velocity = 0;
+    const s = drag.samples;
+    if (s.length > 1) {
+      const last = s[s.length - 1];
+      const first = s.find((p) => last.t - p.t <= 100) || s[0];
+      if (last.t > first.t) velocity = (last.x - first.x) / (last.t - first.t);
+    }
+    drag = null;
+    if (!wasX) return;
+    calPager.suppressClickUntil = now() + 400;
+    const months = L.calendarSwipeMonths(dx, velocity, viewport.clientWidth);
+    if (months) {
+      if (navigator.vibrate) navigator.vibrate(10);
+      flipCalendarMonths(months);
+    } else {
+      // Spring back to the current month.
+      track.style.transition = 'transform 240ms cubic-bezier(0.22,0.9,0.3,1)';
+      track.style.transform = 'translateX(-100%)';
+    }
+  };
+  viewport.addEventListener('pointerup', endDrag);
+  viewport.addEventListener('pointercancel', endDrag);
+
+  // Desktop wheel/trackpad: accumulate, fast scroll flips many months.
+  viewport.addEventListener('wheel', (e) => {
+    if (calPager.animating) return;
+    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY)
+      ? e.deltaX : (e.shiftKey ? e.deltaY : 0);
+    if (!delta) return; // plain vertical wheel keeps scrolling the page
+    e.preventDefault();
+    // Scroll right/down = next month (RTL page turn), like swipe left.
+    calPager.wheelAccum += delta;
+    clearTimeout(calPager.wheelTimer);
+    calPager.wheelTimer = setTimeout(() => { calPager.wheelAccum = 0; }, 250);
+    const { months, remainder } =
+      L.calendarWheelMonths(calPager.wheelAccum);
+    if (months) {
+      calPager.wheelAccum = remainder;
+      flipCalendarMonths(months);
+    }
+  }, { passive: false });
+
+  // Keyboard while the calendar is on screen (RTL: Left = next).
+  document.addEventListener('keydown', (e) => {
+    if ($('#view-calendar').hidden) return;
+    if (!$('#month-picker-overlay').hidden) {
+      if (e.key === 'Escape') closeMonthPicker();
+      return;
+    }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); flipCalendarMonths(1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); flipCalendarMonths(-1); }
+    else if (e.key === 'PageDown') { e.preventDefault(); flipCalendarMonths(12); }
+    else if (e.key === 'PageUp') { e.preventDefault(); flipCalendarMonths(-12); }
+    else if (e.key === 'Home') { e.preventDefault(); goCalendarToday(); }
+  });
+}
+
+/* Month/year picker: tap the calendar title. */
+let monthPickerYear = null;
+function openMonthPicker() {
+  monthPickerYear = Number(state.calMonth.split('-')[0]);
+  renderMonthPicker();
+  $('#month-picker-overlay').hidden = false;
+}
+function closeMonthPicker() {
+  $('#month-picker-overlay').hidden = true;
+}
+function renderMonthPicker() {
+  $('#mp-year').textContent = monthPickerYear;
+  const wrap = $('#mp-months');
+  wrap.textContent = '';
+  const names = [];
+  for (let m = 1; m <= 12; m++) {
+    names.push(new Intl.DateTimeFormat('he-IL', { month: 'long' })
+      .format(new Date(monthPickerYear, m - 1, 1)));
+  }
+  names.forEach((name, i) => {
+    const monthStr = monthPickerYear + '-' + String(i + 1).padStart(2, '0');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'mp-month' +
+      (monthStr === state.calMonth ? ' selected' : '') +
+      (monthStr === L.todayISO().slice(0, 7) ? ' current' : '');
+    const anniv = L.anniversaryInMonth(monthPickerYear, i + 1);
+    btn.innerHTML = '<span>' + escHtml(name) + '</span>' +
+      (anniv ? '<span class="mp-anniv">❤️ ' + anniv.count + '</span>' : '');
+    btn.addEventListener('click', () => {
+      closeMonthPicker();
+      if (monthStr === state.calMonth) return;
+      const [y1, m1] = state.calMonth.split('-').map(Number);
+      const delta = (monthPickerYear - y1) * 12 + (i + 1 - m1);
+      if (Math.abs(delta) <= 12) flipCalendarMonths(delta);
+      else { state.calMonth = monthStr; renderCalendar(); }
+    });
+    wrap.appendChild(btn);
+  });
+}
+function wireMonthPicker() {
+  $('#mp-close').addEventListener('click', closeMonthPicker);
+  $('#mp-prev-year').addEventListener('click', () => {
+    monthPickerYear--; renderMonthPicker();
+  });
+  $('#mp-next-year').addEventListener('click', () => {
+    monthPickerYear++; renderMonthPicker();
+  });
+  $('#mp-today').addEventListener('click', () => {
+    closeMonthPicker(); goCalendarToday();
+  });
+  $('#month-picker-overlay').addEventListener('click', (e) => {
+    if (e.target.id === 'month-picker-overlay') closeMonthPicker();
+  });
 }
 
 /* =====================================================================

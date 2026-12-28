@@ -140,13 +140,20 @@
   <section id="view-calendar" class="view" hidden>
     <div class="date-nav">
       <button id="prev-month" class="icon-btn" aria-label="חודש קודם">›</button>
-      <div id="calendar-title" class="calendar-title"></div>
+      <button id="calendar-title" class="calendar-title calendar-title-btn"
+              aria-label="בחירת חודש ושנה"></button>
       <button id="next-month" class="icon-btn" aria-label="חודש הבא">‹</button>
+      <button id="calendar-today" class="calendar-today-btn">היום</button>
     </div>
     <div class="calendar-weekdays">
       <span>א׳</span><span>ב׳</span><span>ג׳</span><span>ד׳</span><span>ה׳</span><span>ו׳</span><span>ש׳</span>
     </div>
-    <div id="calendar-grid" class="calendar-grid"></div>
+    <!-- Swipe pager: only prev/current/next month panels exist in the
+         DOM (virtualized); a fast fling flips several months. -->
+    <div id="calendar-viewport" class="calendar-viewport">
+      <div id="calendar-track" class="calendar-track"></div>
+    </div>
+    <p class="hint center calendar-swipe-hint">החליקו בין חודשים — החלקה מהירה מדפדפת רחוק</p>
     <div id="calendar-legend" class="legend center"></div>
   </section>
 
@@ -178,6 +185,22 @@
   <button data-view="streak" class="tab"><span class="tab-icon">🔥</span>רצף</button>
 </nav>
 
+
+<!-- Calendar month/year picker (tap the calendar title) -->
+<div id="month-picker-overlay" hidden>
+  <div id="month-picker-sheet" role="dialog" aria-modal="true"
+       aria-label="בחירת חודש ושנה">
+    <div class="jump-handle" aria-hidden="true"></div>
+    <div class="jump-head">
+      <button id="mp-prev-year" class="icon-btn" aria-label="שנה קודמת">›</button>
+      <h2 id="mp-year"></h2>
+      <button id="mp-next-year" class="icon-btn" aria-label="שנה הבאה">‹</button>
+      <button id="mp-close" class="icon-btn" aria-label="סגירה">✕</button>
+    </div>
+    <div id="mp-months" class="mp-months"></div>
+    <button id="mp-today" class="action-btn wide">היום</button>
+  </div>
+</div>
 
 <!-- Fast date jump bottom sheet -->
 <div id="jump-overlay" hidden>

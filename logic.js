@@ -96,30 +96,32 @@
   }
 
   /**
-   * Group consecutive photo/video blocks so they render as one Waffle-style
-   * grid. Real text (and conflict copies) break a run; EMPTY text blocks
-   * do not — an empty paragraph sitting between photos (very common:
-   * Enter, then add photos one by one) is absorbed into the grid instead
-   * of shattering it into single photos. Empty paragraphs elsewhere are
-   * likewise not rendered, except a single trailing one, which is the
-   * always-ready writing area under the entry. Data model unchanged:
-   * this is purely a rendering grouping.
+   * Display grouping (Zak, 2026-12-28): ALL photos/videos of the day
+   * render together in ONE Waffle-style grid right after the title,
+   * then every text/audio paragraph in its original order — media is
+   * never scattered between paragraphs, even when the stored blocks
+   * interleave them. Purely a rendering grouping: entry.json block
+   * order and authorship are untouched, so editing, author chips and
+   * merge keep working exactly as before. Empty paragraphs are
+   * absorbed, except a single trailing one (the writing area).
+   * Conflict copies stay in the text flow so nothing is hidden.
    * Returns [{type:'photos', blocks:[...]} | {type:'block', block}].
    */
   function groupBlocks(blocks) {
     var list = blocks || [];
-    var groups = [];
+    var media = [];
+    var rest = [];
     list.forEach(function (b, i) {
       if (isEmptyTextBlock(b) && i !== list.length - 1) return; // absorbed
-      var last = groups[groups.length - 1];
       if ((b.type === 'photo' || b.type === 'video') && !b.conflictOf) {
-        if (last && last.type === 'photos') last.blocks.push(b);
-        else groups.push({ type: 'photos', blocks: [b] });
+        media.push(b);
       } else {
-        groups.push({ type: 'block', block: b });
+        rest.push({ type: 'block', block: b });
       }
     });
-    return groups;
+    var groups = [];
+    if (media.length) groups.push({ type: 'photos', blocks: media });
+    return groups.concat(rest);
   }
 
   /** Grid columns for a run of n photos (Waffle-like layout). */
@@ -4152,6 +4154,81 @@
     };
   }
 
+  /* ---------------- calendar month swipe ---------------- */
+
+  /** Axis lock for calendar drags: horizontal flips months, vertical
+   *  keeps scrolling the page. Same slop rule as the lightbox, but a
+   *  tie goes horizontal here (the calendar is a horizontal pager). */
+  function calendarAxisLock(dx, dy, slop) {
+    var s = slop == null ? 10 : slop;
+    var ax = Math.abs(dx), ay = Math.abs(dy);
+    if (Math.max(ax, ay) < s) return null;
+    return ax >= ay ? 'x' : 'y';
+  }
+
+  /** Months to flip on calendar swipe release (RTL: swipe left =
+   *  next months, swipe right = previous). A slow deliberate drag
+   *  past ~22% of the width flips exactly one month; a fast fling
+   *  carries momentum — velocity maps to several months (capped at
+   *  12, one year per fling), like iOS date scrubbing. A strong
+   *  flick back toward centre cancels. velocityX is px/ms. */
+  function calendarSwipeMonths(dx, velocityX, width) {
+    var w = Math.max(1, width || 390);
+    var dir = dx < 0 ? 1 : dx > 0 ? -1 : 0;
+    if (!dir) return 0;
+    var v = velocityX || 0;
+    var speed = v * (dx > 0 ? 1 : -1); // + = moving with the drag
+    if (speed < -0.45) return 0; // flicked back: cancel
+    var dist = Math.abs(dx);
+    var committed = dist >= Math.min(90, w * 0.22) ||
+      (dist >= 24 && speed >= 0.35);
+    if (!committed) return 0;
+    if (speed < 0.5) return dir; // slow swipe: one month
+    var extra = Math.floor((speed - 0.5) / 0.4) + 1;
+    // A long fast drag across most of the screen adds a bit more.
+    if (dist > w * 0.7) extra += 1;
+    return dir * Math.min(12, 1 + extra);
+  }
+
+  /** Wheel/trackpad accumulation -> whole months. Fast scrolling
+   *  (large accumulated delta in one burst) flips several months.
+   *  Returns {months, remainder} so the caller keeps the leftover. */
+  function calendarWheelMonths(accumulated) {
+    var step = 120; // px of wheel travel per month
+    var months = Math.trunc((accumulated || 0) / step);
+    months = Math.max(-12, Math.min(12, months));
+    return { months: months, remainder: (accumulated || 0) - months * step };
+  }
+
+  /** 'YYYY-MM' shifted by delta months. */
+  function shiftMonthStr(monthStr, delta) {
+    var parts = String(monthStr).split('-').map(Number);
+    var d = new Date(parts[0], parts[1] - 1 + (delta || 0), 1);
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1);
+  }
+
+  /** Anniversary label with the real count: '41 חודשים יחד ❤️'. */
+  function anniversaryLabel(count) {
+    return count + ' חודשים יחד ❤️';
+  }
+
+  /** The anniversary celebrated inside a Gregorian month, if any:
+   *  {date, count, label}. (A short February can occasionally contain
+   *  no Hebrew 9th at all — then null, and callers fall back to the
+   *  next anniversary.) */
+  function anniversaryInMonth(year, month) {
+    var days = new Date(year, month, 0).getDate();
+    for (var d = 1; d <= days; d++) {
+      var iso = year + '-' + pad(month) + '-' + pad(d);
+      var info = anniversaryInfo(iso);
+      if (info) {
+        return { date: iso, count: info.count,
+                 label: anniversaryLabel(info.count) };
+      }
+    }
+    return null;
+  }
+
   var api = {
     toISODate: toISODate, todayISO: todayISO, parseISODate: parseISODate,
     addDays: addDays, diffDays: diffDays, weekKey: weekKey,
@@ -4249,6 +4326,12 @@
     pinchScale: pinchScale,
     doubleTapZoomScale: doubleTapZoomScale,
     clampLightboxPan: clampLightboxPan,
+    calendarAxisLock: calendarAxisLock,
+    calendarSwipeMonths: calendarSwipeMonths,
+    calendarWheelMonths: calendarWheelMonths,
+    shiftMonthStr: shiftMonthStr,
+    anniversaryLabel: anniversaryLabel,
+    anniversaryInMonth: anniversaryInMonth,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
