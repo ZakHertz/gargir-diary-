@@ -5080,26 +5080,41 @@ function wireDaySwipe() {
   }, true);
 }
 
-/** Elegant empty state for a past day with no entry (pre-migration),
- *  with jumps to the nearest existing entries. */
+/** Elegant empty state for a past day (or today) with no entry yet,
+ *  with a clear call to action to fill the day in and jumps to the
+ *  nearest existing entries. Viewing alone creates nothing: the entry
+ *  is only created by the first keystroke or photo (lazy creation). */
 function renderEmptyPast() {
   const el = $('#empty-past');
-  const isPastEmpty = state.date < L.todayISO() &&
+  const today = L.todayISO();
+  const isEmptyDay = state.date <= today &&
     state.entryLoadedFor === state.date &&
     !L.entryHasContent(state.entry) && !jumpSummary(state.date);
-  if (!isPastEmpty) { el.hidden = true; el.dataset.date = ''; return; }
+  if (!isEmptyDay) { el.hidden = true; el.dataset.date = ''; return; }
   if (el.dataset.date === state.date && !el.hidden) return;
   el.dataset.date = state.date;
   el.hidden = false;
   el.textContent = '';
+  const isToday = state.date === today;
   const title = document.createElement('div');
   title.className = 'empty-past-title';
   title.textContent = 'אין כאן רשומה עדיין';
   const sub = document.createElement('div');
-  sub.textContent =
-    'הרשומות הישנות יגיעו עם ההמרה מ־Waffle. אפשר לכתוב כאן בכל זאת — ' +
-    'זה יישמר כמו כל יום.';
-  el.append(title, sub);
+  sub.textContent = isToday
+    ? 'אפשר לכתוב את היום עכשיו — זה נשמר אוטומטית תחת התאריך של היום.'
+    : 'אפשר להשלים את היום הזה עכשיו — זה יישמר תחת התאריך שלו, ' +
+      'יופיע בלוח השנה וייספר ברצף.';
+  const cta = document.createElement('button');
+  cta.type = 'button';
+  cta.className = 'empty-past-cta';
+  cta.textContent = isToday ? 'לכתוב את היום הזה' : 'להשלים את היום הזה';
+  cta.addEventListener('click', () => {
+    focusWritingArea();
+    const texts = document.querySelectorAll('#blocks .block-text');
+    const target = texts[texts.length - 1];
+    if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  });
+  el.append(title, sub, cta);
   const near = L.nearestEntryDates(
     Object.keys(effectiveIndex().entries), state.date);
   const btns = document.createElement('div');

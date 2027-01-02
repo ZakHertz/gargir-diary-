@@ -860,7 +860,15 @@ body.lb-open { overflow: hidden; }
   border-radius: var(--radius); color: var(--muted);
 }
 .empty-past[hidden] { display: none; }
-.empty-past .empty-past-title { font-size: 17px; font-weight: 700; color: var(--text); }
+.empty-past .empty-past-title { font-size: 17px; font-weight: 700; color: var(--text); margin-bottom: 6px; }
+.empty-past-cta {
+  display: block; width: 100%; max-width: 360px; margin: 16px auto 4px;
+  padding: 16px 24px; font-size: 18px; font-weight: 800;
+  background: var(--accent); color: var(--accent-dark);
+  border: none; border-radius: 999px; cursor: pointer;
+  box-shadow: 0 4px 18px rgba(245, 166, 35, 0.35);
+}
+.empty-past-cta:active { transform: scale(0.98); }
 .empty-past-btns { display: flex; gap: 10px; justify-content: center; margin-top: 14px; flex-wrap: wrap; }
 .entry-skeleton { padding: 6px 2px 16px; }
 .entry-skeleton[hidden] { display: none; }

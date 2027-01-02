@@ -7,7 +7,7 @@
  * offline fallback. skipWaiting + clients.claim make a new worker take
  * over immediately, and app.js reloads once when that happens.
  * Bump CACHE_VERSION whenever shell files change. */
-const CACHE_VERSION = 'zyj-shell-v18';
+const CACHE_VERSION = 'zyj-shell-v19';
 const SHELL = [
   '.',
   'index.html',
